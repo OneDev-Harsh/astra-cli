@@ -13,6 +13,7 @@
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import { getEnv, getConfigPath } from "./config-loader";
 import { getSandboxApiKey, isSandboxEnabled, SANDBOX_MODEL } from "./sandbox-config";
+import { getConfig } from "../config/index.ts";
 
 // ── Cached State ───────────────────────────────────────────────────────────
 
@@ -47,7 +48,9 @@ export async function getAgentModel(sessionId?: string) {
  */
 function getAgentModelStandard(sessionId?: string) {
   const apiKey = getEnv("OPENROUTER_API_KEY");
-  const modelId = getEnv("OPENROUTER_DEFAULT_MODEL");
+  // Model may come from the legacy env var or the merged astra.json config
+  // ("model": "provider/model"), with the env var taking precedence.
+  const modelId = getEnv("OPENROUTER_DEFAULT_MODEL") ?? getConfig().model;
 
   if (!apiKey) {
     throw new Error(
@@ -59,8 +62,8 @@ function getAgentModelStandard(sessionId?: string) {
 
   if (!modelId) {
     throw new Error(
-      "OPENROUTER_DEFAULT_MODEL is not set." +
-        '\n  Run "astra setup" to configure your keys, or set the env var.' +
+      "No default model is configured. Set OPENROUTER_DEFAULT_MODEL (via \"astra setup\")" +
+        '  or add "model": "provider/model" to astra.json.' +
         `\n  Config file: ${getConfigPath()}`
     );
   }

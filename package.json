@@ -49,9 +49,11 @@
     "docx": "^9.7.1",
     "dotenv": "^17.4.2",
     "figlet": "^1.11.0",
+    "ink": "^7.1.1",
     "marked": "^18.0.4",
     "marked-terminal": "^7.3.0",
-    "playwright": "^1.61.1"
+    "playwright": "^1.61.1",
+    "react": "^19.2.8"
   },
   "keywords": [
     "ai",
