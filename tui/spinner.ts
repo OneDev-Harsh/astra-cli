@@ -161,7 +161,8 @@ export interface SpinnerContext {
     updateMessage: (msg: string) => void;
     updateMetric: (metric: string) => void;
     incrementOutputChunk: () => void;
-    writeStreamChunk: (chunk: string) => void; 
+    writeStreamChunk: (chunk: string) => void;
+    writeReasoningChunk: (chunk: string) => void;
     updateTokens: (usage: LanguageModelUsage) => void;
     logStep: (text: string) => void;
 }
@@ -200,10 +201,13 @@ class AutonomousLoader {
     private readonly showTime: boolean;
     private tokenState: TokenState = { ...INITIAL_TOKEN_STATE };
 
-    // Tracks active stdout text streaming independently from token telemetry
+    // Tracks active stdout text & reasoning streaming independently from token telemetry
     private isWritingStream = false;
     private streamHasOutput = false;
     private lastStreamEndedWithNewline = false;
+    private isWritingReasoning = false;
+    private reasoningHasOutput = false;
+    private lastReasoningEndedWithNewline = false;
     private spinnerLineDirty = false;
     private paused = false;
     private stopped = false;
@@ -253,7 +257,18 @@ class AutonomousLoader {
         this.tokenState.streaming = true;
     }
 
+    private finishReasoningLine(): void {
+        if (!this.isWritingReasoning) return;
+        if (this.reasoningHasOutput && !this.lastReasoningEndedWithNewline) {
+            process.stdout.write("\n");
+        }
+        this.isWritingReasoning = false;
+        this.reasoningHasOutput = false;
+        this.lastReasoningEndedWithNewline = false;
+    }
+
     private finishStreamLine(): void {
+        this.finishReasoningLine();
         if (!this.isWritingStream) return;
         if (this.streamHasOutput && !this.lastStreamEndedWithNewline) {
             process.stdout.write("\n");
@@ -272,8 +287,31 @@ class AutonomousLoader {
         }
     }
 
+    public writeReasoningChunk(chunk: string) {
+        if (!chunk || this.stopped) return;
+
+        if (!this.isWritingReasoning) {
+            this.isWritingReasoning = true;
+            this.reasoningHasOutput = false;
+            this.lastReasoningEndedWithNewline = false;
+            if (this.isTTY && !this.paused) {
+                this.clearSpinnerLine();
+                this.showCursor();
+            }
+            process.stdout.write(chalk.dim("  [thinking] "));
+        }
+
+        process.stdout.write(chalk.dim(chunk));
+        this.reasoningHasOutput = true;
+        this.lastReasoningEndedWithNewline = chunk.endsWith("\n");
+    }
+
     public writeStreamChunk(chunk: string) {
         if (!chunk || this.stopped) return;
+
+        if (this.isWritingReasoning) {
+            this.finishReasoningLine();
+        }
 
         this.tokenState.liveChunks++;
         this.tokenState.streaming = true;
@@ -296,6 +334,9 @@ class AutonomousLoader {
     }
 
     public logStep(text: string) {
+        if (this.isWritingReasoning) {
+            this.finishReasoningLine();
+        }
         if (this.isWritingStream) {
             this.finishStreamLine();
         }
@@ -335,6 +376,9 @@ class AutonomousLoader {
         this.isWritingStream = false;
         this.streamHasOutput = false;
         this.lastStreamEndedWithNewline = false;
+        this.isWritingReasoning = false;
+        this.reasoningHasOutput = false;
+        this.lastReasoningEndedWithNewline = false;
         this.spinnerLineDirty = false;
         this.tokenState = { ...INITIAL_TOKEN_STATE };
 
@@ -352,7 +396,7 @@ class AutonomousLoader {
             clearTimeout(this.timer);
             this.timer = null;
         }
-        if (this.isWritingStream) {
+        if (this.isWritingStream || this.isWritingReasoning) {
             this.finishStreamLine();
         } else {
             this.clearSpinnerLine();
@@ -374,7 +418,7 @@ class AutonomousLoader {
             clearTimeout(this.timer);
             this.timer = null;
         }
-        if (this.isWritingStream) {
+        if (this.isWritingStream || this.isWritingReasoning) {
             this.finishStreamLine();
         } else if (!this.paused) {
             this.clearSpinnerLine();
@@ -384,7 +428,7 @@ class AutonomousLoader {
     private loop(): void {
         if (this.stopped || this.paused || !this.isTTY) return;
 
-        if (!this.isWritingStream) {
+        if (!this.isWritingStream && !this.isWritingReasoning) {
             this.render();
         }
         this.tickCount++;
@@ -401,7 +445,7 @@ class AutonomousLoader {
     }
 
     private render(): void {
-        if (!this.isTTY || this.isWritingStream || this.paused || this.stopped) return;
+        if (!this.isTTY || this.isWritingStream || this.isWritingReasoning || this.paused || this.stopped) return;
 
         const ms = this.elapsed;
         const fatigue = Math.min(ms / 12000, 1.0);
@@ -494,7 +538,8 @@ export async function withSpinner<T>(
         updateMessage: (msg) => loader.updateMessage(msg),
         updateMetric: (metric) => loader.updateMetric(metric),
         incrementOutputChunk: () => loader.incrementOutputChunk(),
-        writeStreamChunk: (chunk) => loader.writeStreamChunk(chunk), 
+        writeStreamChunk: (chunk) => loader.writeStreamChunk(chunk),
+        writeReasoningChunk: (chunk) => loader.writeReasoningChunk(chunk),
         updateTokens: (usage) => loader.updateTokens(usage),
         logStep: (text) => loader.logStep(text)
     };

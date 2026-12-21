@@ -118,7 +118,6 @@ export class WorkflowBuilder {
         "detect_framework",
         "read_package_json",
         "show_pending_changes",
-        "apply_changes",
       ],
     });
   }
@@ -301,20 +300,20 @@ export class WorkflowBuilder {
   // ─── Validation ────────────────────────────────────────────────────────────
 
   static validateWorkflow(
-  workflow: MultiAgentWorkflow
-): ValidationResult {
+    workflow: MultiAgentWorkflow,
+  ): ValidationResult {
+    const builder = new WorkflowBuilder(workflow.id, workflow.goal);
+    const target = builder.getWorkflow();
+    target.agents.push(...workflow.agents);
+    target.strategy = workflow.strategy;
+    target.initialPrompt = workflow.initialPrompt;
+    target.expectedOutput = workflow.expectedOutput;
+    target.createdAt = workflow.createdAt;
+    target.updatedAt = workflow.updatedAt;
+    target.meta = workflow.meta;
 
-  const builder = new WorkflowBuilder(
-    workflow.id,
-    workflow.goal
-  );
-
-  builder.getWorkflow().agents.push(
-    ...workflow.agents
-  );
-
-  return builder.validate();
-}
+    return builder.validate();
+  }
 
   validate(): ValidationResult {
     const errors: string[] = [];

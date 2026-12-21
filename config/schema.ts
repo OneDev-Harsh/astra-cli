@@ -7,7 +7,16 @@
  * full JSON-Schema validator (no extra runtime dependency).
  */
 
-import type { AstraConfig, PermissionAction } from "./types.ts";
+import type {
+  AstraConfig,
+  LocalBackend,
+  LocalProviderConfig,
+  PermissionAction,
+  ProviderProfileConfig,
+  ProviderType,
+  ThinkingMode,
+  ToolProfile,
+} from "./types.ts";
 
 export const ASTRA_CONFIG_SCHEMA_ID = "https://astra.dev/config.json";
 export const ASTRA_CONFIG_SCHEMA_URL = ASTRA_CONFIG_SCHEMA_ID;
@@ -19,6 +28,30 @@ export function getSchemaJson(): unknown {
 }
 
 const PERMISSION_ACTIONS: PermissionAction[] = ["allow", "ask", "deny"];
+export const PROVIDER_TYPES: ProviderType[] = [
+  "openrouter",
+  "sandbox",
+  "ollama",
+  "unsloth",
+  "llama-cpp",
+  "lmstudio",
+  "vllm",
+  "openai-compatible",
+];
+export const LOCAL_BACKENDS: LocalBackend[] = [
+  "ollama",
+  "unsloth",
+  "llama-cpp",
+  "lmstudio",
+  "vllm",
+  "openai-compatible",
+];
+export const TOOL_PROFILES: ToolProfile[] = ["auto", "full", "core"];
+export const THINKING_MODES: ThinkingMode[] = ["auto", "on", "off"];
+
+function isLocalProviderType(provider: unknown): provider is LocalBackend {
+  return typeof provider === "string" && LOCAL_BACKENDS.includes(provider as LocalBackend);
+}
 
 /**
  * Lightweight structural validation. Returns a list of human-readable
@@ -27,10 +60,32 @@ const PERMISSION_ACTIONS: PermissionAction[] = ["allow", "ask", "deny"];
 export function validateConfig(config: AstraConfig): string[] {
   const issues: string[] = [];
 
+  if (typeof config.provider === "string") {
+    if (!PROVIDER_TYPES.includes(config.provider)) {
+      issues.push(
+        `"provider" must be one of ${PROVIDER_TYPES.join(", ")} (got "${config.provider}").`
+      );
+    }
+  } else if (config.provider !== undefined && (config.provider === null || typeof config.provider !== "object" || Array.isArray(config.provider))) {
+    issues.push(`"provider" must be a provider name string or provider settings map.`);
+  }
+
+  if (config.activeProfile !== undefined && typeof config.activeProfile !== "string") {
+    issues.push(`"activeProfile" must be a string.`);
+  }
+
   if (config.model !== undefined && typeof config.model !== "string") {
     issues.push(`"model" must be a string like "provider/model" (got ${typeof config.model}).`);
   }
-  if (typeof config.model === "string" && config.model && config.model.split("/").length < 2) {
+  const activeProfileProvider =
+    config.activeProfile && config.profiles?.[config.activeProfile]?.provider;
+  const effectiveProvider = typeof config.provider === "string" ? config.provider : activeProfileProvider;
+  if (
+    typeof config.model === "string" &&
+    config.model &&
+    !isLocalProviderType(effectiveProvider) &&
+    config.model.split("/").length < 2
+  ) {
     issues.push(
       `"model" should be in "provider/model" form (got "${config.model}"). ` +
         `Example: "anthropic/claude-sonnet-4-5".`
@@ -49,11 +104,82 @@ export function validateConfig(config: AstraConfig): string[] {
     issues.push(`"skillsDirs" must be an array of paths.`);
   }
 
+  validateLocalLike(issues, "local", config.local, false);
+  validateProfiles(issues, config.profiles);
   validatePermission(issues, "permission", config.permission);
   validateAgents(issues, config.agent);
   validateCommands(issues, config.command);
 
   return issues;
+}
+
+function validateLocalLike(
+  issues: string[],
+  label: string,
+  entry: LocalProviderConfig | ProviderProfileConfig | undefined,
+  requireProvider: boolean
+): void {
+  if (entry === undefined) return;
+  if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
+    issues.push(`"${label}" must be an object.`);
+    return;
+  }
+
+  if (requireProvider) {
+    const profile = entry as ProviderProfileConfig;
+    if (typeof profile.provider !== "string" || !PROVIDER_TYPES.includes(profile.provider)) {
+      issues.push(
+        `"${label}.provider" must be one of ${PROVIDER_TYPES.join(", ")} (got "${String(profile.provider)}").`
+      );
+    }
+  }
+
+  if (entry.backend !== undefined && !LOCAL_BACKENDS.includes(entry.backend)) {
+    issues.push(
+      `"${label}.backend" must be one of ${LOCAL_BACKENDS.join(", ")} (got "${entry.backend}").`
+    );
+  }
+  if (entry.baseUrl !== undefined && (typeof entry.baseUrl !== "string" || entry.baseUrl.trim() === "")) {
+    issues.push(`"${label}.baseUrl" must be a non-empty URL string.`);
+  }
+  if (entry.model !== undefined && (typeof entry.model !== "string" || entry.model.trim() === "")) {
+    issues.push(`"${label}.model" must be a non-empty string.`);
+  }
+  if (entry.apiKey !== undefined && typeof entry.apiKey !== "string") {
+    issues.push(`"${label}.apiKey" must be a string (literal or "{env:VAR}").`);
+  }
+  if (entry.timeoutMs !== undefined && (typeof entry.timeoutMs !== "number" || entry.timeoutMs <= 0)) {
+    issues.push(`"${label}.timeoutMs" must be a positive number.`);
+  }
+  if (entry.contextWindow !== undefined && (typeof entry.contextWindow !== "number" || entry.contextWindow <= 0)) {
+    issues.push(`"${label}.contextWindow" must be a positive integer.`);
+  }
+  if (entry.thinking !== undefined && !THINKING_MODES.includes(entry.thinking)) {
+    issues.push(`"${label}.thinking" must be "auto", "on", or "off" (got "${entry.thinking}").`);
+  }
+  if (entry.structuredOutputs !== undefined && typeof entry.structuredOutputs !== "boolean") {
+    issues.push(`"${label}.structuredOutputs" must be a boolean.`);
+  }
+  if (entry.toolProfile !== undefined && !TOOL_PROFILES.includes(entry.toolProfile)) {
+    issues.push(`"${label}.toolProfile" must be "auto", "full", or "core" (got "${entry.toolProfile}").`);
+  }
+  if (
+    entry.extraBody !== undefined &&
+    (entry.extraBody === null || typeof entry.extraBody !== "object" || Array.isArray(entry.extraBody))
+  ) {
+    issues.push(`"${label}.extraBody" must be a JSON object.`);
+  }
+}
+
+function validateProfiles(issues: string[], profiles: AstraConfig["profiles"]): void {
+  if (profiles === undefined) return;
+  if (profiles === null || typeof profiles !== "object" || Array.isArray(profiles)) {
+    issues.push(`"profiles" must be an object keyed by profile name.`);
+    return;
+  }
+  for (const [name, profile] of Object.entries(profiles)) {
+    validateLocalLike(issues, `profiles.${name}`, profile, true);
+  }
 }
 
 function validatePermission(

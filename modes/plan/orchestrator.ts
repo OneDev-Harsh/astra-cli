@@ -1,40 +1,59 @@
-import { isCancel, text } from "@clack/prompts";
+import { confirm, isCancel, text } from "@clack/prompts";
 import chalk from "chalk";
+import { generatePlan } from "./planner";
+import { printPlan, selectSteps } from "./selection";
 import { defaultAgentConfig } from "../agent/types";
 import { ActionTracker } from "../agent/action-tracker";
 import { ToolExecutor } from "../agent/tool-executor";
 import { createAgentTools } from "../agent/agent-tools";
 import { stepCountIs, ToolLoopAgent } from "ai";
-import { getAgentModel, withAiRetry, getRetryConfig } from "../../ai";
-import { renderTerminalMarkdown } from "../../tui/terminal-md";
+import { getAgentModel, withAiRetry, getRetryConfig, resolveProviderConfigSafe } from "../../ai";
+import type { Plan, PlanStep } from "./types";
 import { runApprovalFlow } from "../agent/approval";
 import { withSpinner } from "../../tui/spinner";
 import type { SpinnerContext, LanguageModelUsage } from "../../tui/spinner";
 import {
+    BROWSER_AUTOMATION_INSTRUCTION,
+    buildCompactContextSummary,
+    filterToolsForProfile,
+    getLocalToolProfileNotice,
+    isBrowserAutomationRequest,
+    streamAgentResponse,
+} from "../stream-helpers.ts";
+import {
     beginSession,
     endSession,
     markSessionInterrupted,
-    formatSessionLine,
-    readSessionActions,
+    recordUserMessage,
+    recordAgentMessage,
+    flushSessionStore,
 } from "../../session";
 import { createSessionTools } from "../../session/session-tools";
 import { promptToRetryAiCall } from "../../ai/retry-prompt";
 import { logAndContinue } from "../../core/logger";
-import { createWebTools } from "../plan/web-tools";
+import { createWebTools } from "./web-tools";
+import { McpProxyManager } from "../mcp/manager";
+import { createNativeBrowserTools } from "../agent/browser-tools";
+import { BrowserService } from "../agent/browser-service";
 
-const customAstraInstruction = 
+const customAstraInstruction =
     "You are Astra, an AI-native development CLI companion tool built to help " +
     "the user navigate, analyze, and build within their workspace codebase. If the user asks " +
     "who you are, what your name is, or what model you are running on, you must always identify " +
     "yourself exclusively as Astra. Do not mention your underlying model architecture or provider.";
 
+function stepPrompt(goal: string, step: PlanStep): string {
+    const hints = step.hints?.length ? `\nHints:\n${step.hints.map((h) => `- ${h}`).join("\n")}` : "";
+    return [`Goal: ${goal}`, `Step: ${step.title}`, step.description, hints].filter(Boolean).join("\n");
+}
+
 function extractUsage(usage: unknown): LanguageModelUsage {
     const raw = usage as any;
     return {
-        promptTokens:     raw?.promptTokens     ?? undefined,
+        promptTokens: raw?.promptTokens ?? undefined,
         completionTokens: raw?.completionTokens ?? undefined,
-        inputTokens:      raw?.inputTokens      ?? undefined,
-        outputTokens:     raw?.outputTokens     ?? undefined,
+        inputTokens: raw?.inputTokens ?? undefined,
+        outputTokens: raw?.outputTokens ?? undefined,
     };
 }
 
@@ -57,7 +76,10 @@ function getToolDetailsString(toolName: string, input: any): string {
         case "run_test_file": return targetPath ? `testing ${chalk.cyan(targetPath)}` : "";
         case "session_search":
         case "web_search": return input.query ? `searching for ${chalk.italic(`"${input.query}"`)}` : "";
+        case "web_crawl":
         case "fetch_url": return input.url ? `fetching ${chalk.underline.dim(input.url)}` : "";
+        case "browser_navigate": return input.url ? `navigating to ${chalk.underline.dim(input.url)}` : "";
+        case "browser_click": return input.selector ? `clicking ${chalk.cyan(`"${input.selector}"`)}` : "";
         default:
             if (targetPath) return `target: ${targetPath}`;
             if (input.query) return `query: "${input.query}"`;
@@ -70,14 +92,13 @@ function createStepFinishHandler(ctx: SpinnerContext, state: { lastStepTimestamp
     return ({ toolCalls, usage }: { toolCalls: any[]; usage?: any }) => {
         const now = Date.now();
         const stepDurationMs = now - state.lastStepTimestamp;
-        state.lastStepTimestamp = now; 
+        state.lastStepTimestamp = now;
 
         const elapsedSeconds = (stepDurationMs / 1000).toFixed(1);
         const stepMetrics = extractUsage(usage);
         const inT = stepMetrics.inputTokens ?? stepMetrics.promptTokens ?? 0;
         const outT = stepMetrics.outputTokens ?? stepMetrics.completionTokens ?? 0;
 
-        // Process step logs BEFORE updating token configurations to preserve layout line states
         if (toolCalls && toolCalls.length > 0) {
             for (const tool of toolCalls) {
                 const detailedInfo = getToolDetailsString(tool.toolName, tool.input);
@@ -87,7 +108,7 @@ function createStepFinishHandler(ctx: SpinnerContext, state: { lastStepTimestamp
                     `  ${chalk.blue("➔")} ${chalk.dim("Executed:")} ` +
                     `${chalk.cyan.bold(tool.toolName)}` +
                     `${separator}${detailedInfo} ` +
-                    `${chalk.gray(`(${elapsedSeconds}s · ↑${inT} ↓${outT} tokens)`)}`
+                    `${chalk.gray(`(${elapsedSeconds}s · ↑${inT} ↓${outT} tokens)`)}`,
                 );
             }
         }
@@ -102,225 +123,335 @@ async function streamAgentCall(
     agent: any,
     prompt: string,
     ctx: SpinnerContext,
+    options: { showReasoning: boolean; resolvedConfig?: ReturnType<typeof resolveProviderConfigSafe> },
 ): Promise<string> {
     const stepTimingState = { lastStepTimestamp: Date.now() };
-
-    const streamResult = await agent.stream({
-        prompt,
+    return streamAgentResponse(agent, prompt, ctx, {
+        showReasoning: options.showReasoning,
         onStepFinish: createStepFinishHandler(ctx, stepTimingState),
+        resolvedConfig: options.resolvedConfig,
     });
-
-    let accumulated = "";
-
-    for await (const chunk of streamResult.textStream) {
-        accumulated += chunk;
-        ctx.writeStreamChunk(chunk);
-    }
-
-    if (accumulated.trim()) {
-        ctx.logStep(""); 
-    }
-
-    return accumulated;
 }
 
-export async function runPlanMode(preCapturedGoal?: string) {
-    console.log(chalk.bold("\n   Agent mode\n"));
+export async function runPlanMode(preCapturedGoal?: string): Promise<void> {
+    console.log(chalk.bold("\n   Plan mode\n"));
 
     const preloadedModelPromise = getAgentModel();
+    preloadedModelPromise.catch(() => {});
 
     const goal = preCapturedGoal ?? await text({
-        message: "What would you like the agent to do for you?",
-        placeholder: "Concrete task for this codebase...",
+        message: "What is your goal?",
+        placeholder: "Describe the feature, refactor, or fix to plan and execute...",
     });
 
     if (isCancel(goal) || !goal.trim()) return;
 
-    await preloadedModelPromise;
+    try {
+        await preloadedModelPromise;
+    } catch (modelErr) {
+        const msg = modelErr instanceof Error ? modelErr.message : String(modelErr);
+        logAndContinue("plan", modelErr, { phase: "model-init" });
+        console.error(chalk.red(`\n  ✗ ${msg}\n`));
+        process.exitCode = 1;
+        return;
+    }
 
     const config = defaultAgentConfig();
     const tracker = new ActionTracker();
     const executor = new ToolExecutor(tracker, config);
 
-    const approveCreatedFile = async (filePath: string): Promise<string> => {
-        const ok = await runApprovalFlow(tracker, {
-            paths: [filePath],
-            skipBatchPrompt: true,
-        });
-
-        if (!ok) {
-            executor.discardStagedPath(filePath);
-            return `User rejected creating ${filePath}. Do not modify or rely on this file unless you recreate it later.`;
-        }
-
-        const { errors } = executor.applyApprovedFromTracker();
-        if (errors.length) {
-            executor.discardStagedPath(filePath);
-            logAndContinue("agent", new Error(`Failed to apply approved file ${filePath}: ${errors.join("; ")}`), {
-                filePath,
-                errorCount: errors.length,
-            });
-            throw new Error(`Failed to apply approved file ${filePath}: ${errors.join("; ")}`);
-        }
-
-        return `Created and applied ${filePath} after user approval.`;
-    };
-
-    const resumeId = (globalThis as any).__ASTRA_RESUME_SESSION__ as string | undefined;
-    if (resumeId) delete (globalThis as any).__ASTRA_RESUME_SESSION__;
-
-    const { entry: sessionEntry, contextSummary } = beginSession({
-        workspacePath: config.codebasePath,
-        mode: "agent",
-        goal: goal.trim(),
-        resumeSessionId: resumeId,
-    });
-
-    if (resumeId) {
-        console.log(chalk.dim("\n   Resuming previous session transaction history...\n"));
-        const historicActions = readSessionActions(resumeId);
-        if (historicActions.length > 0) {
-            executor.hydrateFromActions(historicActions);
-        }
-    }
-
-    const tools = {
-        ...createAgentTools(executor, { afterCreateFile: approveCreatedFile }),
-        ...createSessionTools(config.codebasePath),
-        ...createWebTools(tracker),
-    };
-
-    const instructions = contextSummary
-    ? [
-          contextSummary,
-          `Workspace root: ${config.codebasePath}`,
-          "All mutations are staged until approval.",
-          "You have access to historical state updates loaded in the overlay loop.",
-          customAstraInstruction,
-      ].join("\n")
-    : [
-          `Workspace root: ${config.codebasePath}`,
-          "All mutations are staged until approval.",
-          customAstraInstruction,
-      ].join("\n");
-
-    const optimizedModel = await getAgentModel(sessionEntry.id);
-
-    const agent = new ToolLoopAgent({
-        model: optimizedModel,
-        stopWhen: stepCountIs(50),
-        instructions,
-        tools,
-    });
-
-    let resultText = "";
-    const retryConfig = getRetryConfig();
-
     try {
-        resultText = await withAiRetry(
-            () =>
-                withSpinner(
-                    {
-                        message: "Agent is working on your task...",
-                        doneMessage: "done",
-                        failMessage: "something went wrong",
-                    },
-                    (ctx) => streamAgentCall(agent, goal.trim(), ctx),
-                ),
-            "The agent hit a provider error.",
-            {
-                enabled: retryConfig.enabled,
-                retryConfig: {
-                    maxRetries: retryConfig.maxRetries,
-                    baseDelayMs: 1000,
-                    maxDelayMs: 30000,
-                    backoffMultiplier: 2,
-                    jitter: true,
-                    maxJitterMs: 1000,
-                    version: 1,
-                } as any,
-                showProgress: retryConfig.showProgress,
-                askBeforeRetry: false,
-            },
-        );
-    } catch (error) {
-        logAndContinue("agent", error, {
-            phase: "primary-run",
-            sessionId: sessionEntry.id,
+        const approveCreatedFile = async (filePath: string): Promise<string> => {
+            const ok = await runApprovalFlow(tracker, {
+                paths: [filePath],
+                skipBatchPrompt: true,
+            });
+
+            if (!ok) {
+                executor.discardStagedPath(filePath);
+                return `User rejected creating ${filePath}. Do not modify or rely on this file unless you recreate it later.`;
+            }
+
+            const { errors } = executor.applyApprovedFromTracker();
+            if (errors.length) {
+                executor.discardStagedPath(filePath);
+                logAndContinue("plan", new Error(`Failed to apply approved file ${filePath}: ${errors.join("; ")}`), {
+                    filePath,
+                    errorCount: errors.length,
+                });
+                throw new Error(`Failed to apply approved file ${filePath}: ${errors.join("; ")}`);
+            }
+
+            return `Created and applied ${filePath} after user approval.`;
+        };
+
+        const approveMutation = async (filePath: string): Promise<string> => {
+            const ok = await runApprovalFlow(tracker, {
+                paths: [filePath],
+                skipBatchPrompt: true,
+            });
+
+            if (!ok) {
+                executor.discardStagedPath(filePath);
+                return `User rejected changes to ${filePath}. The modification has been discarded.`;
+            }
+
+            const { errors } = executor.applyApprovedFromTracker();
+            if (errors.length) {
+                executor.discardStagedPath(filePath);
+                logAndContinue("plan", new Error(`Failed to apply approved changes to ${filePath}: ${errors.join("; ")}`), {
+                    filePath,
+                    errorCount: errors.length,
+                });
+                throw new Error(`Failed to apply approved changes to ${filePath}: ${errors.join("; ")}`);
+            }
+
+            return `Changes to ${filePath} applied successfully.`;
+        };
+
+        const approveComponentInstall = async (componentName: string, installationPath: string): Promise<string> => {
+            const pendingShell = tracker
+                .getPendingMutations()
+                .filter((a) => a.type === "tool_execute")
+                .at(-1);
+            if (pendingShell) {
+                tracker.updateStatus(pendingShell.id, "approved", true);
+            }
+
+            const { errors } = executor.applyApprovedFromTracker();
+            if (errors.length) {
+                logAndContinue("plan", new Error(`Failed to apply approved component install: ${errors.join("; ")}`), {
+                    componentName,
+                    errorCount: errors.length,
+                });
+                throw new Error(`Failed to apply approved component install: ${errors.join("; ")}`);
+            }
+
+            return `Successfully installed component '${componentName}' into '${installationPath}'.`;
+        };
+
+        const { entry: sessionEntry, contextSummary } = beginSession({
+            workspacePath: config.codebasePath,
+            mode: "plan",
             goal: goal.trim(),
         });
+        recordUserMessage(sessionEntry.id, goal.trim());
 
-        const manualRetry = await promptToRetryAiCall(
-            "Automatic retries exhausted. Would you like to try once more?",
-            error,
-        );
-
-        if (manualRetry) {
+        let plan: Plan;
+        while (true) {
             try {
-                resultText = await withSpinner(
-                    {
-                        message: "Agent is working on your task...",
-                        doneMessage: "done",
-                        failMessage: "something went wrong",
-                    },
-                    (ctx) => streamAgentCall(agent, goal.trim(), ctx),
+                plan = await generatePlan(goal.trim());
+                break;
+            } catch (error) {
+                logAndContinue("plan", error, { phase: "generate-plan", goal: goal.trim() });
+                const retry = await promptToRetryAiCall(
+                    "Plan generation hit a provider error.",
+                    error,
                 );
-            } catch (finalError) {
-                logAndContinue("agent", finalError, {
-                    phase: "manual-retry",
-                    sessionId: sessionEntry.id,
-                    goal: goal.trim(),
-                });
+                if (retry) continue;
                 markSessionInterrupted(sessionEntry.id);
-                await endSession(sessionEntry.id, tracker, "Stopped after final manual retry failed.");
+                await endSession(sessionEntry.id, tracker, "Stopped while generating a plan.");
                 executor.discardChanges();
                 return;
             }
-        } else {
-            markSessionInterrupted(sessionEntry.id);
-            await endSession(sessionEntry.id, tracker, "Stopped after AI provider error (all retries exhausted).");
+        }
+
+        printPlan(plan);
+
+        const selected = await selectSteps(plan);
+        if (selected.length === 0) {
+            await endSession(sessionEntry.id, tracker, "Plan generated; no steps selected.");
+            return;
+        }
+
+        const proceed = await confirm({
+            message: `Execute ${selected.length} step(s)`,
+            initialValue: true,
+        });
+
+        if (isCancel(proceed) || !proceed) {
+            await endSession(sessionEntry.id, tracker, "Plan execution cancelled before starting.");
+            return;
+        }
+
+        let dynamicMcpTools: Record<string, any> = {};
+        try {
+            dynamicMcpTools = await McpProxyManager.getInstance().getAssembledTools();
+        } catch (mcpError: any) {
+            logAndContinue("plan", new Error("Dynamic MCP injection encountered an isolated error"), {
+                error: mcpError?.message ?? String(mcpError),
+            });
+        }
+
+        const resolvedConfig = resolveProviderConfigSafe();
+        const isBrowserRequest = isBrowserAutomationRequest(plan.goal);
+        const includeBrowserTools =
+            (resolvedConfig?.resolvedToolProfile ?? "full") === "full" || isBrowserRequest;
+        const showReasoning = (resolvedConfig?.thinking ?? "auto") !== "off";
+        const profileNotice = getLocalToolProfileNotice(resolvedConfig, {
+            browserToolsEnabled: isBrowserRequest && (resolvedConfig?.resolvedToolProfile ?? "full") === "core",
+        });
+
+        const rawTools = {
+            ...createAgentTools(executor, {
+                afterCreateFile: approveCreatedFile,
+                afterQueueComponentInstall: approveComponentInstall,
+                afterMutation: approveMutation,
+            }),
+            ...createWebTools(tracker),
+            ...createSessionTools(config.codebasePath),
+            ...dynamicMcpTools,
+            ...(includeBrowserTools ? createNativeBrowserTools() : {}),
+        };
+        const tools = filterToolsForProfile(rawTools, resolvedConfig, {
+            isBrowserRequest,
+            dynamicMcpNames: Object.keys(dynamicMcpTools),
+        });
+        const scopedContext = buildCompactContextSummary(contextSummary, resolvedConfig);
+
+        const instructions = [
+            scopedContext ?? "",
+            `Workspace root: ${config.codebasePath}`,
+            "All mutations are staged until approval.",
+            includeBrowserTools ? BROWSER_AUTOMATION_INSTRUCTION : "",
+            customAstraInstruction,
+        ]
+            .filter(Boolean)
+            .join("\n");
+
+        const model = await getAgentModel(sessionEntry.id);
+        const retryConfig = getRetryConfig();
+        let lastResponse = "";
+
+        if (profileNotice) {
+            console.log(profileNotice);
+        }
+
+        for (const step of selected) {
+            console.log(chalk.bold(`\nStep: ${step.title}\n`));
+
+            const agent = new ToolLoopAgent({
+                model,
+                stopWhen: stepCountIs(50),
+                instructions,
+                tools,
+            });
+
+            try {
+                const r = await withAiRetry(
+                    () =>
+                        withSpinner(
+                            {
+                                message: `Executing: ${step.title}`,
+                                doneMessage: "done",
+                                failMessage: "failed",
+                            },
+                            (ctx) => streamAgentCall(agent, stepPrompt(plan.goal, step), ctx, { showReasoning, resolvedConfig }),
+                        ),
+                    `Step "${step.title}" hit a provider error.`,
+                    {
+                        enabled: retryConfig.enabled,
+                        retryConfig: {
+                            maxRetries: retryConfig.maxRetries,
+                            baseDelayMs: 1000,
+                            maxDelayMs: 30000,
+                            backoffMultiplier: 2,
+                            jitter: true,
+                            maxJitterMs: 1000,
+                        },
+                        showProgress: retryConfig.showProgress,
+                        askBeforeRetry: false,
+                    },
+                );
+
+                if (r.trim()) {
+                    lastResponse = r.trim();
+                    recordAgentMessage(sessionEntry.id, lastResponse);
+                }
+            } catch (error) {
+                logAndContinue("plan", error, {
+                    phase: "execute-step",
+                    stepTitle: step.title,
+                    sessionId: sessionEntry.id,
+                });
+                const retry = await promptToRetryAiCall(
+                    `Step "${step.title}" hit a provider error.`,
+                    error,
+                );
+                if (retry) {
+                    try {
+                        const r = await withSpinner(
+                            {
+                                message: `Executing: ${step.title}`,
+                                doneMessage: "done",
+                                failMessage: "failed",
+                            },
+                            (ctx) => streamAgentCall(agent, stepPrompt(plan.goal, step), ctx, { showReasoning, resolvedConfig }),
+                        );
+                        if (r.trim()) {
+                            lastResponse = r.trim();
+                            recordAgentMessage(sessionEntry.id, lastResponse);
+                        }
+                        continue;
+                    } catch (finalErr) {
+                        logAndContinue("plan", finalErr, {
+                            phase: "manual-retry-step",
+                            stepTitle: step.title,
+                            sessionId: sessionEntry.id,
+                        });
+                    }
+                }
+                markSessionInterrupted(sessionEntry.id);
+                await endSession(sessionEntry.id, tracker, `Stopped during step: ${step.title}`);
+                executor.discardChanges();
+                return;
+            }
+        }
+
+        const ok = await runApprovalFlow(tracker);
+
+        if (!ok) {
+            await endSession(
+                sessionEntry.id,
+                tracker,
+                lastResponse || "Plan execution cancelled",
+            );
             executor.discardChanges();
             return;
         }
-    }
 
-    // Render markdown text response to the console before running the approval flow
-    if (resultText.trim()) {
-        console.log(renderTerminalMarkdown(resultText));
-    }
-
-    const ok = await runApprovalFlow(tracker);
-    if (!ok) {
-        await endSession(sessionEntry.id, tracker, resultText || "(no response)");
-        executor.discardChanges();
-        return;
-    }
-
-    await withSpinner(
-        {
-            message: "Applying approved changes...",
-            doneMessage: "all changes applied",
-            failMessage: "some operations failed",
-        },
-        async () => {
-            const { errors } = executor.applyApprovedFromTracker();
-            if (errors.length) {
-                logAndContinue("agent", new Error("Some apply operations failed"), {
-                    phase: "apply-changes",
-                    sessionId: sessionEntry.id,
-                    errorCount: errors.length,
-                    errors,
-                });
-                console.log(chalk.red("\nSome operations reported errors:\n"));
-                for (const e of errors) {
-                    console.log(chalk.red(`   - ${e}`));
+        await withSpinner(
+            {
+                message: "Applying approved changes...",
+                doneMessage: "all changes applied",
+                failMessage: "some operations failed",
+            },
+            async () => {
+                const { errors } = executor.applyApprovedFromTracker();
+                if (errors.length) {
+                    logAndContinue("plan", new Error("Some apply operations failed"), {
+                        phase: "apply-changes",
+                        sessionId: sessionEntry.id,
+                        errorCount: errors.length,
+                        errors,
+                    });
+                    console.log(chalk.red("\nSome operations reported errors:\n"));
+                    for (const e of errors) console.log(chalk.red(`  - ${e}`));
+                } else {
+                    console.log(chalk.green("\nApplied.\n"));
                 }
-            } else {
-                console.log(chalk.green("\nApplied.\n"));
-            }
-        },
-    );
+            },
+        );
 
-    await endSession(sessionEntry.id, tracker, resultText || "(no response)");
-    executor.discardChanges();
+        await endSession(
+            sessionEntry.id,
+            tracker,
+            lastResponse || `Plan executed with ${selected.length} step(s).`,
+        );
+        executor.discardChanges();
+    } finally {
+        await BrowserService.getInstance().shutdown();
+        await McpProxyManager.getInstance().shutdown();
+        flushSessionStore();
+    }
 }

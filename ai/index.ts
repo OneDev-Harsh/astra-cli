@@ -1,4 +1,33 @@
 export { getAgentModel, isSandboxMode, getSandboxConfigSafe, invalidateModelCache } from "./ai.config.ts";
+export {
+  clearModelCache,
+  resolveProviderConfig,
+  resolveProviderConfigSafe,
+  getModelFromRegistry,
+  setRuntimeModelOverrides,
+  getRuntimeModelOverrides,
+  clearRuntimeModelOverrides,
+  registerProviderAdapter,
+  discoverLocalServers,
+  fetchModelsFromServer,
+  testLocalConnection,
+  wrapModelForStructuredOutput,
+  normalizeOpenAIBaseUrl,
+  isLocalProvider,
+  getLocalPreset,
+  LOCAL_PRESETS,
+  LocalProviderError,
+  findLocalProviderError,
+} from "./providers/index.ts";
+export type {
+  ModelOverride,
+  ResolvedProviderConfig,
+  DiscoveredServer,
+  LocalPreset,
+  LocalConnectionTestResult,
+  ProviderAdapter,
+} from "./providers/index.ts";
+export { getEnvSource, getProcessEnvOnly, getEnv, saveConfig, getConfigPath, getConfigDir } from "./config-loader.ts";
 export { withAiRetry, createRetryableAiCall, DEFAULT_AI_RETRY_CONFIG } from "./auto-retry";
 export type { AiRetryConfig } from "./auto-retry";
 export { getRetryConfig, getMultiRetryConfig } from "./config-loader";

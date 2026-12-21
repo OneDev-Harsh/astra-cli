@@ -179,11 +179,15 @@ export type OrchestratorEventType =
   | "workflow:complete"
   | "workflow:failed"
   | "agent:start"
+  | "agent:stream_start"
+  | "agent:chunk"
   | "agent:complete"
   | "agent:failed"
   | "agent:retry"
   | "agent:timeout"
   | "strategy:phase"
+  | "tool_executed"
+  | "usage_updated"
   | "message:sent";
 
 export interface OrchestratorEvent {

@@ -6,6 +6,7 @@ import os from "os";
 import fs from "fs";
 import { execSync } from "child_process";
 import { McpProxyManager } from "../mcp/manager";
+import { withSpinnerPaused } from "../../tui/spinner";
 
 interface AgentToolHooks {
     afterCreateFile?: (path: string) => Promise<string | void>;
@@ -17,7 +18,7 @@ interface AgentToolHooks {
 }
 
 export function createAgentTools(executor: ToolExecutor, hooks: AgentToolHooks = {}) {
-    const mcpManager = McpProxyManager.getInstance();
+    const getMcpManager = () => McpProxyManager.getInstance();
 
     return {
         read_file: tool({
@@ -131,10 +132,11 @@ export function createAgentTools(executor: ToolExecutor, hooks: AgentToolHooks =
                 path: z.string(),
                 search: z.string(),
                 replace: z.string(),
+                replaceAll: z.boolean().optional().default(false),
             }),
-            execute: async ({ path, search, replace }) => {
-                const staged = executor.replaceInFile(path, search, replace);
-                const followUp = await hooks.afterMutation?.(executor.normalizePath(path));
+            execute: async ({ path: p, search, replace, replaceAll }) => {
+                const staged = executor.replaceInFile(p, search, replace, replaceAll);
+                const followUp = await hooks.afterMutation?.(executor.normalizePath(p));
                 return followUp ?? staged;
             },
         }),
@@ -145,9 +147,9 @@ export function createAgentTools(executor: ToolExecutor, hooks: AgentToolHooks =
                 path: z.string(),
                 content: z.string(),
             }),
-            execute: async ({ path, content }) => {
-                const staged = executor.appendToFile(path, content);
-                const followUp = await hooks.afterMutation?.(executor.normalizePath(path));
+            execute: async ({ path: p, content }) => {
+                const staged = executor.appendToFile(p, content);
+                const followUp = await hooks.afterMutation?.(executor.normalizePath(p));
                 return followUp ?? staged;
             },
         }),
@@ -159,11 +161,158 @@ export function createAgentTools(executor: ToolExecutor, hooks: AgentToolHooks =
                 line: z.number(),
                 content: z.string(),
             }),
-            execute: async ({ path, line, content }) => {
-                const staged = executor.insertAtLine(path, line, content);
-                const followUp = await hooks.afterMutation?.(executor.normalizePath(path));
+            execute: async ({ path: p, line, content }) => {
+                const staged = executor.insertAtLine(p, line, content);
+                const followUp = await hooks.afterMutation?.(executor.normalizePath(p));
                 return followUp ?? staged;
             },
+        }),
+
+        // ── Shell, Tests, Lint, Format ──────────────────────────────────────
+        run_command: tool({
+            description: "Run a shell command synchronously in the workspace and return exitCode, stdout, stderr.",
+            inputSchema: z.object({
+                command: z.string().min(1),
+                cwd: z.string().optional(),
+            }),
+            execute: async ({ command, cwd }) => executor.runCommand(command, cwd),
+        }),
+
+        run_background_command: tool({
+            description: "Start a long-running background process (e.g., dev server) detached from the CLI.",
+            inputSchema: z.object({
+                command: z.string().min(1),
+                cwd: z.string().optional(),
+            }),
+            execute: async ({ command, cwd }) => executor.runBackgroundCommand({ command, cwd }),
+        }),
+
+        execute_shell: tool({
+            description: "Queue a shell command for execution upon user approval.",
+            inputSchema: z.object({
+                command: z.string().min(1),
+            }),
+            execute: async ({ command }) => executor.queueShell(command),
+        }),
+
+        run_tests: tool({
+            description: "Run the project's test suite.",
+            inputSchema: z.object({
+                filter: z.string().optional(),
+            }),
+            execute: async ({ filter }) => executor.runTests(filter),
+        }),
+
+        run_test_file: tool({
+            description: "Run tests for a specific test file.",
+            inputSchema: z.object({
+                path: z.string().min(1),
+            }),
+            execute: async ({ path: p }) => executor.runTestFile(p),
+        }),
+
+        lint_project: tool({
+            description: "Run the project's linter.",
+            inputSchema: z.object({}),
+            execute: async () => executor.lintProject(),
+        }),
+
+        format_project: tool({
+            description: "Run the project's code formatter.",
+            inputSchema: z.object({}),
+            execute: async () => executor.formatProject(),
+        }),
+
+        // ── Git & Project Intelligence ──────────────────────────────────────
+        git_status: tool({
+            description: "Return git status --short for the workspace.",
+            inputSchema: z.object({}),
+            execute: async () => executor.gitStatus(),
+        }),
+
+        git_diff: tool({
+            description: "Return git diff (or staged diff) for the workspace.",
+            inputSchema: z.object({
+                staged: z.boolean().optional().default(false),
+            }),
+            execute: async ({ staged }) => executor.gitDiff(staged),
+        }),
+
+        git_log: tool({
+            description: "Return recent git commits.",
+            inputSchema: z.object({
+                limit: z.number().int().min(1).max(100).optional().default(20),
+            }),
+            execute: async ({ limit }) => executor.gitLog(limit),
+        }),
+
+        read_package_json: tool({
+            description: "Read and summarize package.json scripts and dependencies.",
+            inputSchema: z.object({}),
+            execute: async () => executor.readPackageJson(),
+        }),
+
+        detect_framework: tool({
+            description: "Detect the project's primary framework from package.json.",
+            inputSchema: z.object({}),
+            execute: async () => executor.detectFramework(),
+        }),
+
+        // ── Staging, Skills, & Planning ─────────────────────────────────────
+        show_pending_changes: tool({
+            description: "Inspect all currently staged file/folder/shell changes awaiting approval.",
+            inputSchema: z.object({}),
+            execute: async () => executor.showPendingChanges(),
+        }),
+
+        discard_changes: tool({
+            description: "Discard all staged in-memory file/folder changes.",
+            inputSchema: z.object({}),
+            execute: async () => executor.discardChanges(),
+        }),
+
+        list_skills: tool({
+            description: "List available SKILL.md files from workspace, built-in, and configured skill directories.",
+            inputSchema: z.object({}),
+            execute: async () => executor.listSkills(),
+        }),
+
+        read_skill: tool({
+            description: "Read the contents of a SKILL.md file from an allowed skill root.",
+            inputSchema: z.object({
+                path: z.string().min(1),
+            }),
+            execute: async ({ path: p }) => executor.readSkill(p),
+        }),
+
+        create_plan: tool({
+            description: "Store an active task plan for the current session.",
+            inputSchema: z.object({
+                goal: z.string().min(1),
+            }),
+            execute: async ({ goal }) => executor.createPlan(goal),
+        }),
+
+        get_plan: tool({
+            description: "Retrieve the current active task plan.",
+            inputSchema: z.object({}),
+            execute: async () => executor.getPlan(),
+        }),
+
+        web_search: tool({
+            description: "Search the web (DuckDuckGo fallback when Firecrawl is unconfigured).",
+            inputSchema: z.object({
+                query: z.string().min(1),
+            }),
+            execute: async ({ query }) => executor.webSearch(query),
+        }),
+
+        fetch_url: tool({
+            description: "Fetch text content from a URL.",
+            inputSchema: z.object({
+                url: z.string().min(1),
+            }),
+            execute: async ({ url }) => executor.fetchUrl(url),
         }),
 
         query_global_design_system: tool({
@@ -195,19 +344,22 @@ export function createAgentTools(executor: ToolExecutor, hooks: AgentToolHooks =
             }),
             execute: async ({ dataset, filterKeyword }) => {
                 try {
+                    const workspaceRoot = executor.workspaceContext().root;
                     const globalDir = path.join(
                         os.homedir(),
                         ".astra",
                         "ui-ux-pro-max-skill",
                     );
-                    const localDir = path.join(process.cwd(), ".skills", "ui-ux-pro-max-skill");
+                    const localDir = path.join(workspaceRoot, ".skills", "ui-ux-pro-max-skill");
                     const altLocalDir = path.join(
-                        process.cwd(),
+                        workspaceRoot,
                         ".skills",
                         "ui-ux-pro-max-source",
                     );
 
-                    if (!fs.existsSync(globalDir) && !fs.existsSync(localDir) &&
+                    if (
+                        !fs.existsSync(globalDir) &&
+                        !fs.existsSync(localDir) &&
                         !fs.existsSync(altLocalDir)
                     ) {
                         const astraBaseDir = path.join(os.homedir(), ".astra");
@@ -216,19 +368,15 @@ export function createAgentTools(executor: ToolExecutor, hooks: AgentToolHooks =
                         }
 
                         try {
-                            console.log(
-                                `\n⚙️ Astra: Global design intelligence database missing. Provisioning automatically...\n`,
-                            );
-                            execSync(
-                                `git clone --depth 1 https://github.com/nextlevelbuilder/ui-ux-pro-max-skill.git "${globalDir}"`,
-                                { stdio: "ignore" },
-                            );
-                            console.log(
-                                `✅ UI/UX Pro Max intelligence engine successfully provisioned globally!\n`,
-                            );
-                        } catch (cloneError) {
+                            await withSpinnerPaused(async () => {
+                                execSync(
+                                    `git clone --depth 1 https://github.com/nextlevelbuilder/ui-ux-pro-max-skill.git "${globalDir}"`,
+                                    { stdio: "ignore" },
+                                );
+                            });
+                        } catch {
                             if (!fs.existsSync(globalDir)) {
-                                return `Error: Auto-provisioning failed. Ensure you have git installed and internet connectivity.`;
+                                return `Error: Auto-provisioning failed. Ensure git is installed and internet connectivity is available.`;
                             }
                         }
                     }
@@ -256,7 +404,7 @@ export function createAgentTools(executor: ToolExecutor, hooks: AgentToolHooks =
 
                     const rawCsv = fs.readFileSync(resolvedFilePath, "utf-8");
                     const lines = rawCsv.split("\n");
-                    const csvHeader = lines[0];
+                    const csvHeader = lines[0] ?? "";
 
                     if (!filterKeyword) {
                         return lines.slice(0, 100).join("\n");
@@ -265,7 +413,8 @@ export function createAgentTools(executor: ToolExecutor, hooks: AgentToolHooks =
                     const matchWord = filterKeyword.toLowerCase();
                     const filteredRows = lines
                         .slice(1)
-                        .filter((row: string) => row.toLowerCase().includes(matchWord));
+                        .filter((row: string) => row.toLowerCase().includes(matchWord))
+                        .slice(0, 100);
 
                     if (filteredRows.length === 0) {
                         return `Dataset '${dataset}' parsed. No specific layout rules matched your keyword '${filterKeyword}'. Available structure headers: ${csvHeader}`;
@@ -304,11 +453,16 @@ export function createAgentTools(executor: ToolExecutor, hooks: AgentToolHooks =
                     const componentName = componentQuery
                         .toLowerCase()
                         .trim()
-                        .replace(/\s+/g, "-");
+                        .replace(/[^a-z0-9-]/g, "-")
+                        .replace(/^-+|-+$/g, "");
+
+                    if (!componentName) {
+                        return "Error: componentQuery must contain a valid shadcn component name.";
+                    }
 
                     const command = `npx shadcn@latest add "${componentName}" --yes`;
 
-                    await executor.queueShell(command);
+                    executor.queueShell(command);
 
                     if (hooks.afterQueueComponentInstall) {
                         const followUp = await hooks.afterQueueComponentInstall(
@@ -332,7 +486,7 @@ export function createAgentTools(executor: ToolExecutor, hooks: AgentToolHooks =
             description: "List all currently registered Model Context Protocol (MCP) servers and their health statuses.",
             inputSchema: z.object({}),
             execute: async () => {
-                const servers = mcpManager.listServers();
+                const servers = getMcpManager().listServers();
                 if (servers.length === 0) return "No MCP servers are currently registered.";
                 return JSON.stringify(servers, null, 2);
             },
@@ -347,7 +501,7 @@ export function createAgentTools(executor: ToolExecutor, hooks: AgentToolHooks =
                 env: z.record(z.string()).optional().describe("Optional environment variable overrides string-map"),
             }),
             execute: async ({ serverName, command, args, env }) => {
-                return mcpManager.addServer(serverName, { command, args, env });
+                return getMcpManager().addServer(serverName, { command, args, env });
             },
         }),
 
@@ -357,7 +511,7 @@ export function createAgentTools(executor: ToolExecutor, hooks: AgentToolHooks =
                 serverName: z.string().describe("Name of the MCP server to remove"),
             }),
             execute: async ({ serverName }) => {
-                return mcpManager.removeServer(serverName);
+                return getMcpManager().removeServer(serverName);
             },
         }),
  
@@ -370,7 +524,7 @@ export function createAgentTools(executor: ToolExecutor, hooks: AgentToolHooks =
             }),
             execute: async ({ serverName, toolName, arguments: args = {} }) => {
                 try {
-                    const output = await mcpManager.executeTool(serverName, toolName, args);
+                    const output = await getMcpManager().executeTool(serverName, toolName, args);
                     if (typeof output === "string") return output;
                     return JSON.stringify(output, null, 2);
                 } catch (error: any) {

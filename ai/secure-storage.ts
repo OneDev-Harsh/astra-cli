@@ -46,11 +46,21 @@ async function getKeytar(): Promise<Keytar | null> {
   if (keytarAvailable !== null) return keytarInstance;
 
   try {
-    // Dynamic import — keytar is optional
-    const mod = await import("keytar");
-    keytarInstance = mod.default || mod;
-    keytarAvailable = true;
-    return keytarInstance;
+    // Dynamic import via variable avoids TS2307 when optional native dependency keytar is not installed
+    const pkg = "keytar";
+    const mod = (await import(pkg)) as { default?: Keytar } & Partial<Keytar>;
+    const candidate = mod.default ?? mod;
+    if (
+      typeof candidate.getPassword === "function" &&
+      typeof candidate.setPassword === "function" &&
+      typeof candidate.deletePassword === "function"
+    ) {
+      keytarInstance = candidate as Keytar;
+      keytarAvailable = true;
+      return keytarInstance;
+    }
+    keytarAvailable = false;
+    return null;
   } catch {
     keytarAvailable = false;
     return null;

@@ -188,20 +188,8 @@ export function createSession(input: {
   const c = cache();
   c.addEntry(entry);
 
-  // Enforce MAX_SESSIONS limit
-  const index = c.getIndex();
-  if (index.sessions.length > MAX_SESSIONS) {
-    const removed = index.sessions.splice(MAX_SESSIONS);
-    for (const r of removed) {
-      try {
-        fs.unlinkSync(path.join(STORE_DIR, `${r.id}.json`));
-      } catch {
-        /* ignore */
-      }
-    }
-    // Mark dirty again since we modified
-    c.markDirty();
-  }
+  // Enforce MAX_SESSIONS limit (keeps entryCache + dirtyEntries synchronized)
+  c.prune(MAX_SESSIONS);
 
   return entry;
 }
@@ -226,9 +214,8 @@ export function updateSession(
     patch = { ...patch, allGoals: [...entry.allGoals, patch.lastGoal] };
   }
 
-  // Apply the patch
-  Object.assign(entry, patch, { updatedAt: now() });
-  c.updateEntry(id, {}); // mark dirty
+  // Apply the patch via cache so index ordering and LRU stay updated
+  c.updateEntry(id, { ...patch, updatedAt: now() });
 
   if (actions) {
     const historyFile = path.join(STORE_DIR, `${id}.json`);

@@ -1,0 +1,362 @@
+import chalk from "chalk";
+import {
+  LocalProviderError,
+  findLocalProviderError,
+  isLocalProvider,
+  type ResolvedProviderConfig,
+} from "../ai/index.ts";
+import type { SpinnerContext } from "../tui/spinner.ts";
+
+const CORE_CODING_TOOL_NAMES = new Set([
+  "read_file",
+  "create_file",
+  "replace_in_file",
+  "modify_file",
+  "delete_file",
+  "list_files",
+  "search_files",
+  "grep",
+  "run_command",
+  "git_status",
+  "list_skills",
+  "read_skill",
+  "web_search",
+  "fetch_url",
+]);
+
+const CORE_UI_TOOL_NAMES = new Set([
+  "query_global_design_system",
+  "fetch_premium_ui_component",
+]);
+
+export const CORE_BROWSER_TOOL_NAMES = new Set([
+  "browser_navigate",
+  "browser_snapshot",
+  "browser_get_text",
+  "browser_click",
+  "browser_type",
+  "browser_press_key",
+  "browser_scroll",
+  "browser_wait_for_element",
+  "browser_take_screenshot",
+  "browser_close",
+]);
+
+export const BROWSER_AUTOMATION_INSTRUCTION =
+  "BROWSER AUTOMATION ENABLED: You have live Playwright browser tools " +
+  "('browser_navigate', 'browser_snapshot', 'browser_click', 'browser_type', " +
+  "'browser_press_key', 'browser_get_text', etc.). When the user asks to open a site, " +
+  "automate browser actions, inspect rendered pages, fill forms, or play media in a browser, " +
+  "call these tools directly (start with 'browser_navigate', then 'browser_snapshot') " +
+  "instead of saying you lack browser capabilities.";
+
+/**
+ * Detect whether a prompt requests browser automation or interactive web page actions
+ * (without matching source filenames like `browser-tools.ts`).
+ */
+export function isBrowserAutomationRequest(goal: string): boolean {
+  const clean = goal.trim();
+  if (!clean) return false;
+
+  if (
+    /(?<![./_-])\b(?:playwright|chromium|puppeteer)\b(?![./_-])|(?<![./_-])\bbrowser(?:\s+(?:automation|tools?|control|tab|session|window))?\b(?![./_-])/i.test(
+      clean,
+    )
+  ) {
+    return true;
+  }
+
+  if (
+    /\b(?:take\s+(?:a\s+)?screenshot|screenshot\s+(?:of|the)|fill\s+(?:the\s+|out\s+)?form|submit\s+(?:the\s+)?form|click\s+(?:the\s+|on\s+)?(?:button|link|element)|type\s+into|press\s+key|scroll\s+(?:down|up)|switch\s+tab|open\s+(?:a\s+)?new\s+tab|web\s*page)\b/i.test(
+      clean,
+    )
+  ) {
+    return true;
+  }
+
+  if (
+    /\b(?:open|visit|navigate(?:\s+to)?|go\s+to|browse|launch|inspect|automate)\s+(?:https?:\/\/|www\.|localhost(?::\d+)?|127\.0\.0\.1(?::\d+)?|[a-z0-9-]+\.(?:com|org|net|io|dev|ai|app|co|in|uk)\b|youtube|google|github|reddit|wikipedia|website|site)\b/i.test(
+      clean,
+    )
+  ) {
+    return true;
+  }
+
+  if (/\bplay\s+(?:a\s+|me\s+|some\s+)?(?:song|music|video|track|podcast|playlist|youtube)\b|\bon\s+youtube\b/i.test(clean)) {
+    return true;
+  }
+
+  return false;
+}
+
+function getCoreToolOutputLimit(resolved: ResolvedProviderConfig): number {
+  const ctx = resolved.contextWindow ?? 4096;
+  return ctx <= 8192 ? 4_500 : 10_000;
+}
+
+function truncateToolOutput(result: unknown, maxChars: number): unknown {
+  if (typeof result === "string") {
+    if (result.length <= maxChars) return result;
+    const omitted = result.length - maxChars;
+    return `${result.slice(0, maxChars)}\n... [truncated ${omitted} chars to fit local context window; narrow query/path or pass --tool-profile full]`;
+  }
+  if (result && typeof result === "object" && !Array.isArray(result)) {
+    const rec = result as Record<string, unknown>;
+    if ("stdout" in rec && typeof rec.stdout === "string" && rec.stdout.length > maxChars) {
+      return {
+        ...rec,
+        stdout: truncateToolOutput(rec.stdout, maxChars),
+      };
+    }
+    const serialized = JSON.stringify(result);
+    if (serialized.length > maxChars) {
+      return truncateToolOutput(serialized, maxChars);
+    }
+  }
+  return result;
+}
+
+function wrapCoreToolWithBudget(toolDef: any, maxChars: number): any {
+  if (!toolDef || typeof toolDef !== "object" || typeof toolDef.execute !== "function") {
+    return toolDef;
+  }
+  const origExecute = toolDef.execute;
+  return {
+    ...toolDef,
+    execute: async (args: any, execCtx: any) => {
+      const out = await origExecute(args, execCtx);
+      return truncateToolOutput(out, maxChars);
+    },
+  };
+}
+
+/**
+ * Keep the full tool surface on OpenRouter, Sandbox, and `full` local profiles,
+ * while narrowing `"core"` local profiles to essential non-redundant coding tools
+ * (plus connected dynamic MCP tools and UI tools when requested) and bounding
+ * oversized tool results so prompts stay within small local context windows.
+ */
+export function filterToolsForProfile<T extends Record<string, any>>(
+  tools: T,
+  resolved?: ResolvedProviderConfig | null,
+  options?: {
+    isUiRequest?: boolean;
+    isBrowserRequest?: boolean;
+    dynamicMcpNames?: Iterable<string>;
+  },
+): T {
+  if (!resolved || resolved.resolvedToolProfile !== "core") {
+    return tools;
+  }
+
+  const dynamicNames = new Set(options?.dynamicMcpNames ?? []);
+  const maxToolChars = getCoreToolOutputLimit(resolved);
+  const filtered: Record<string, any> = {};
+
+  for (const [name, toolDef] of Object.entries(tools)) {
+    if (
+      CORE_CODING_TOOL_NAMES.has(name) ||
+      dynamicNames.has(name) ||
+      (options?.isUiRequest && CORE_UI_TOOL_NAMES.has(name)) ||
+      (options?.isBrowserRequest && CORE_BROWSER_TOOL_NAMES.has(name))
+    ) {
+      filtered[name] = wrapCoreToolWithBudget(toolDef, maxToolChars);
+    }
+  }
+
+  return filtered as T;
+}
+
+/**
+ * Strip heavy decorative framing and cap session/project context in `"core"`
+ * local profiles so default 4k-8k context models are never overloaded on turn 1.
+ */
+export function buildCompactContextSummary(
+  contextSummary: string | null | undefined,
+  resolved?: ResolvedProviderConfig | null,
+  maxChars = 1400,
+): string | null {
+  if (!contextSummary) return null;
+  if (!resolved || resolved.resolvedToolProfile !== "core") {
+    return contextSummary;
+  }
+
+  const stripped = contextSummary
+    .replace(/^[=═╔╚║─]{5,}.*$/gm, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
+  if (stripped.length <= maxChars) {
+    return stripped;
+  }
+
+  const budget = Math.max(200, maxChars - 90);
+  const slice = stripped.slice(0, budget);
+  const lastNewline = slice.lastIndexOf("\n");
+  const head = lastNewline > budget * 0.5 ? slice.slice(0, lastNewline) : slice;
+  return `${head.trimEnd()}\n... [context trimmed for core local profile; read ASTRA.md for full details]`;
+}
+
+/**
+ * Shared streaming runner across Agent, Ask, and Plan modes.
+ * Streams both reasoning deltas (unless `--no-think` / `thinking === "off"`)
+ * and assistant text deltas via `SpinnerContext`, and attaches remediation hints
+ * when a local server rejects tool/template calls or overflows context.
+ */
+export async function streamAgentResponse(
+  agent: {
+    stream: (opts: {
+      prompt: string;
+      onStepFinish?: (step: { toolCalls: any[]; usage?: any }) => void;
+      onError?: (event: { error: unknown }) => void;
+    }) => Promise<{ fullStream: AsyncIterable<any> }>;
+  },
+  prompt: string,
+  ctx: SpinnerContext,
+  options: {
+    showReasoning: boolean;
+    onStepFinish: (step: { toolCalls: any[]; usage?: any }) => void;
+    resolvedConfig?: ResolvedProviderConfig | null;
+  },
+): Promise<string> {
+  let streamResult: { fullStream: AsyncIterable<any> };
+  try {
+    streamResult = await agent.stream({
+      prompt,
+      onStepFinish: options.onStepFinish,
+      // Suppress AI SDK's default console.error dump while spinner is active;
+      // errors are surfaced cleanly via fullStream `error` parts below.
+      onError: () => {},
+    });
+  } catch (err) {
+    throw decorateLocalToolError(err, options.resolvedConfig);
+  }
+
+  let accumulated = "";
+  let lastFinishReason: string | undefined;
+
+  try {
+    for await (const part of streamResult.fullStream) {
+      if (part.type === "error") {
+        throw decorateLocalToolError(part.error, options.resolvedConfig);
+      }
+      if (part.type === "tool-error") {
+        const errMsg =
+          part.error instanceof Error ? part.error.message : String(part.error ?? "Invalid tool input");
+        ctx.logStep(
+          `  ${chalk.yellow("⚠")} Tool call ${chalk.cyan(String(part.toolName ?? "unknown"))} failed: ${chalk.dim(errMsg)}`,
+        );
+      } else if (part.type === "finish-step" || part.type === "finish") {
+        if (typeof part.finishReason === "string") {
+          lastFinishReason = part.finishReason;
+        }
+      } else if (part.type === "reasoning-delta" && options.showReasoning && part.text) {
+        ctx.writeReasoningChunk(part.text);
+      } else if (part.type === "text-delta" && part.text) {
+        accumulated += part.text;
+        ctx.writeStreamChunk(part.text);
+      }
+    }
+  } catch (err) {
+    throw decorateLocalToolError(err, options.resolvedConfig);
+  }
+
+  if (accumulated.trim()) {
+    ctx.logStep("");
+  }
+
+  if (lastFinishReason === "length") {
+    const localTip =
+      options.resolvedConfig && isLocalProvider(options.resolvedConfig.provider)
+        ? " Raise Ollama context length (OLLAMA_CONTEXT_LENGTH=16384) or pass --no-think."
+        : " Shorten the prompt or split the task into smaller steps.";
+    ctx.logStep(
+      chalk.yellow(
+        `  ⚠ Stopped early: model reached its context/output limit (finishReason: length).${localTip}`,
+      ),
+    );
+  }
+
+  return accumulated;
+}
+
+/**
+ * Inform user succinctly when a local model defaults to the core toolset.
+ */
+export function getLocalToolProfileNotice(
+  resolved?: ResolvedProviderConfig | null,
+  options?: { browserToolsEnabled?: boolean },
+): string | null {
+  if (!resolved || !isLocalProvider(resolved.provider)) return null;
+  if (resolved.resolvedToolProfile !== "core") return null;
+  if (options?.browserToolsEnabled) {
+    return chalk.dim(
+      "  ℹ Using 'core' tool profile with essential browser automation tools enabled (pass --tool-profile full for all tools).",
+    );
+  }
+  return chalk.dim(
+    "  ℹ Using 'core' tool profile for local model (essential coding tools; ask to use browser or pass --tool-profile full for all tools).",
+  );
+}
+
+/**
+ * Unwrap nested `LocalProviderError` instances and append clear remediation
+ * hints when a local OpenAI-compatible runtime rejects tool/template or
+ * context-length requests (HTTP 400).
+ */
+export function decorateLocalToolError(
+  err: unknown,
+  resolved?: ResolvedProviderConfig | null,
+): Error {
+  const nestedLocal = findLocalProviderError(err);
+  if (nestedLocal) return nestedLocal;
+
+  const baseErr = err instanceof Error ? err : new Error(String(err));
+  if (!resolved || !isLocalProvider(resolved.provider)) return baseErr;
+
+  const statusCode =
+    "statusCode" in baseErr && typeof baseErr.statusCode === "number"
+      ? baseErr.statusCode
+      : "status" in baseErr && typeof baseErr.status === "number"
+        ? baseErr.status
+        : undefined;
+
+  if (
+    statusCode === 400 &&
+    /context\s*(?:length|size|window)|n_ctx|maximum\s*context|prompt\s*(?:is\s*)?(?:too\s*long|longer\s*than)|too\s*many\s*tokens/i.test(
+      baseErr.message,
+    )
+  ) {
+    const hint =
+      resolved.backend === "ollama"
+        ? "Increase Ollama context length (set OLLAMA_CONTEXT_LENGTH=32768 or Ollama App Settings -> Context Length) or start a fresh prompt."
+        : resolved.backend === "llama-cpp"
+          ? "Start llama-server with a larger context (-c 32768) or shorten the prompt."
+          : "Increase your local server's context window (e.g. 32768 tokens) or shorten the prompt.";
+    return new LocalProviderError(baseErr.message, {
+      statusCode: 400,
+      baseUrl: resolved.baseUrl,
+      modelId: resolved.modelId,
+      backend: resolved.backend,
+      hint,
+      cause: baseErr,
+    });
+  }
+
+  if (
+    statusCode === 400 &&
+    /tool|template|jinja|function/i.test(baseErr.message) &&
+    !/Tip:/i.test(baseErr.message)
+  ) {
+    return new LocalProviderError(baseErr.message, {
+      statusCode: 400,
+      baseUrl: resolved.baseUrl,
+      modelId: resolved.modelId,
+      backend: resolved.backend,
+      hint: "Start llama-server with --jinja or switch to a tool-capable model like qwen3.5:9b.",
+      cause: baseErr,
+    });
+  }
+
+  return baseErr;
+}

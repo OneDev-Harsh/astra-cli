@@ -99,7 +99,14 @@ export async function withRetry<T>(
             return { result, stats };
 
         } catch (error) {
-            const classifiedError = classifyError(error instanceof Error ? error : new Error(String(error)));
+            const errObj = error instanceof Error ? error : new Error(String(error));
+            const classifiedError = classifyError(errObj);
+            if (fullConfig.errorClassifier) {
+                const customCategory = fullConfig.errorClassifier(errObj);
+                classifiedError.category = customCategory;
+                classifiedError.isRetryable =
+                    customCategory !== 'permanent' && customCategory !== 'auth';
+            }
             lastError = classifiedError;
             stats.errors.push(classifiedError);
 

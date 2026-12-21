@@ -255,7 +255,12 @@ export async function activateSandbox(serverUrl?: string): Promise<{
 export async function getSandboxApiKey(): Promise<string | null> {
   if (!isSandboxEnabled()) return null;
 
-  // 1. Check secure storage (persists across restarts)
+  // 1. Check memory cache (TTL = SANDBOX_KEY_TTL_MS) before hitting keychain/disk decryption
+  if (isKeyCached()) {
+    return _cachedKey!.key;
+  }
+
+  // 2. Check secure storage (persists across restarts)
   const stored = await getStoredSandboxApiKey();
   if (stored) {
     // Validate/sanitize the stored key — handles bracketed keys from old .env configs
@@ -271,11 +276,6 @@ export async function getSandboxApiKey(): Promise<string | null> {
     // Stored key is invalid — purge it so we don't keep using a bad key
     await deleteStoredSandboxApiKey();
     clearKeyCache();
-  }
-
-  // 2. Check memory cache
-  if (isKeyCached()) {
-    return _cachedKey!.key;
   }
 
   // 3. Fetch fresh from server with HMAC-signed request
@@ -351,7 +351,7 @@ export async function startSandboxServer(
 
   const serverScript = path.join(serverDir, "server.js");
   const port = String(SANDBOX_SERVER_DEFAULT_PORT);
-  const healthUrl = `https://astra-server-oh6s.onrender.com/health`;
+  const healthUrl = `http://127.0.0.1:${port}/health`;
 
   return new Promise((resolve) => {
     const child = spawn("node", [serverScript], {

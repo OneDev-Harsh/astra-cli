@@ -1,29 +1,33 @@
-import z from "zod";
 import chalk from "chalk";
 import { confirm, isCancel, text } from "@clack/prompts";
 import { ToolLoopAgent, stepCountIs } from "ai";
-import { getAgentModel, withAiRetry, getRetryConfig } from "../../ai";
+import { getAgentModel, withAiRetry, getRetryConfig, resolveProviderConfigSafe } from "../../ai";
 import { ActionTracker } from "../agent/action-tracker";
 import { ToolExecutor } from "../agent/tool-executor";
 import { createAgentTools } from "../agent/agent-tools";
 import { defaultAgentConfig } from "../agent/types";
 import { runApprovalFlow } from "../agent/approval";
-import { renderTerminalMarkdown } from "../../tui/terminal-md";
 import { createWebTools } from "../plan/web-tools";
 import { withSpinner } from "../../tui/spinner";
 import type { SpinnerContext, LanguageModelUsage } from "../../tui/spinner";
-import { 
-    beginSession, 
-    endSession, 
+import {
+    buildCompactContextSummary,
+    filterToolsForProfile,
+    streamAgentResponse,
+} from "../stream-helpers.ts";
+import {
+    beginSession,
+    endSession,
     markSessionInterrupted,
-    readSessionActions 
+    recordUserMessage,
+    recordAgentMessage,
+    flushSessionStore,
 } from "../../session";
 import { createSessionTools } from "../../session/session-tools";
 import { promptToRetryAiCall } from "../../ai/retry-prompt";
 import { logAndContinue } from "../../core/logger";
 
-// Shared Persona Instruction
-const customAstraInstruction = 
+const customAstraInstruction =
     "You are Astra, an AI-native development CLI companion tool built to help " +
     "the user navigate, analyze, and build within their workspace codebase. If the user asks " +
     "who you are, what your name is, or what model you are running on, you must always identify " +
@@ -31,24 +35,21 @@ const customAstraInstruction =
 
 function createReadOnlyTools(executor: ToolExecutor) {
     const all = createAgentTools(executor);
-    const {
-        create_file: _cf,
-        modify_file: _mf,
-        delete_file: _df,
-        create_folder: _cfo,
-        replace_in_file: _rif,
-        append_to_file: _atf,
-        insert_at_line: _ial,
-        run_command: _rc,
-        run_background_command: _rbc,
-        execute_shell: _es,
-        run_tests: _rt,
-        run_test_file: _rtf,
-        lint_project: _lp,
-        format_project: _fp,
-        ...readOnly
-    } = all;
-    return readOnly;
+    return {
+        read_file: all.read_file,
+        read_multiple_files: all.read_multiple_files,
+        list_files: all.list_files,
+        search_files: all.search_files,
+        analyze_codebase: all.analyze_codebase,
+        grep: all.grep,
+        git_status: all.git_status,
+        git_diff: all.git_diff,
+        git_log: all.git_log,
+        read_package_json: all.read_package_json,
+        detect_framework: all.detect_framework,
+        list_skills: all.list_skills,
+        read_skill: all.read_skill,
+    };
 }
 
 function asMd(questions: string, answer: string): string {
@@ -58,10 +59,10 @@ function asMd(questions: string, answer: string): string {
 function extractUsage(usage: unknown): LanguageModelUsage {
     const raw = usage as any;
     return {
-        promptTokens:     raw?.promptTokens     ?? undefined,
+        promptTokens: raw?.promptTokens ?? undefined,
         completionTokens: raw?.completionTokens ?? undefined,
-        inputTokens:      raw?.inputTokens      ?? undefined,
-        outputTokens:     raw?.outputTokens     ?? undefined,
+        inputTokens: raw?.inputTokens ?? undefined,
+        outputTokens: raw?.outputTokens ?? undefined,
     };
 }
 
@@ -71,24 +72,13 @@ function getToolDetailsString(toolName: string, input: any): string {
 
     switch (toolName) {
         case "read_file": return targetPath ? `reading ${chalk.yellow(targetPath)}` : "";
-        case "create_file": return targetPath ? `creating ${chalk.green(targetPath)}` : "";
-        case "modify_file":
-        case "replace_in_file":
-        case "append_to_file":
-        case "insert_at_line": return targetPath ? `modifying ${chalk.yellow(targetPath)}` : "";
-        case "delete_file": return targetPath ? `deleting ${chalk.red(targetPath)}` : "";
-        case "create_folder": return targetPath ? `creating directory ${chalk.green(targetPath)}` : "";
-        case "run_command":
-        case "run_background_command":
-        case "execute_shell": return input.command ? `running ${chalk.magenta(`"${input.command}"`)}` : "";
-        case "run_test_file": return targetPath ? `testing ${chalk.cyan(targetPath)}` : "";
         case "session_search":
         case "web_search": return input.query ? `searching for ${chalk.italic(`"${input.query}"`)}` : "";
+        case "web_crawl":
         case "fetch_url": return input.url ? `fetching ${chalk.underline.dim(input.url)}` : "";
         default:
             if (targetPath) return `target: ${targetPath}`;
             if (input.query) return `query: "${input.query}"`;
-            if (input.command) return `cmd: "${input.command}"`;
             return "";
     }
 }
@@ -97,7 +87,7 @@ function createStepFinishHandler(ctx: SpinnerContext, state: { lastStepTimestamp
     return ({ toolCalls, usage }: { toolCalls: any[]; usage?: any }) => {
         const now = Date.now();
         const stepDurationMs = now - state.lastStepTimestamp;
-        state.lastStepTimestamp = now; 
+        state.lastStepTimestamp = now;
 
         const elapsedSeconds = (stepDurationMs / 1000).toFixed(1);
         const stepMetrics = extractUsage(usage);
@@ -113,7 +103,7 @@ function createStepFinishHandler(ctx: SpinnerContext, state: { lastStepTimestamp
                     `  ${chalk.blue("➔")} ${chalk.dim("Executed:")} ` +
                     `${chalk.cyan.bold(tool.toolName)}` +
                     `${separator}${detailedInfo} ` +
-                    `${chalk.gray(`(${elapsedSeconds}s · ↑${inT} ↓${outT} tokens)`)}`
+                    `${chalk.gray(`(${elapsedSeconds}s · ↑${inT} ↓${outT} tokens)`)}`,
                 );
             }
         }
@@ -128,26 +118,14 @@ async function streamAgentCall(
     agent: any,
     prompt: string,
     ctx: SpinnerContext,
+    options: { showReasoning: boolean; resolvedConfig?: ReturnType<typeof resolveProviderConfigSafe> },
 ): Promise<string> {
     const stepTimingState = { lastStepTimestamp: Date.now() };
-
-    const streamResult = await agent.stream({
-        prompt,
+    return streamAgentResponse(agent, prompt, ctx, {
+        showReasoning: options.showReasoning,
         onStepFinish: createStepFinishHandler(ctx, stepTimingState),
+        resolvedConfig: options.resolvedConfig,
     });
-
-    let accumulated = "";
-
-    for await (const chunk of streamResult.textStream) {
-        accumulated += chunk;
-        ctx.writeStreamChunk(chunk);
-    }
-
-    if (accumulated.trim()) {
-        ctx.logStep(""); 
-    }
-
-    return accumulated;
 }
 
 /* ==========================================
@@ -157,15 +135,24 @@ export async function runAskMode(preCapturedGoal?: string) {
     console.log(chalk.bold("\n   Ask mode\n"));
 
     const preloadedModelPromise = getAgentModel();
+    preloadedModelPromise.catch(() => {});
 
     const goal = preCapturedGoal ?? await text({
-        message: "What would you like the agent to do for you?",
-        placeholder: "Concrete task for this codebase...",
+        message: "What would you like to ask about this codebase?",
+        placeholder: "Ask anything (read-only analysis)...",
     });
 
     if (isCancel(goal) || !goal.trim()) return;
 
-    await preloadedModelPromise;
+    try {
+        await preloadedModelPromise;
+    } catch (modelErr) {
+        const msg = modelErr instanceof Error ? modelErr.message : String(modelErr);
+        logAndContinue("ask", modelErr, { phase: "model-init" });
+        console.error(chalk.red(`\n  ✗ ${msg}\n`));
+        process.exitCode = 1;
+        return;
+    }
 
     const config = defaultAgentConfig();
     config.tools.allowShellExecution = false;
@@ -176,357 +163,180 @@ export async function runAskMode(preCapturedGoal?: string) {
     const tracker = new ActionTracker();
     const executor = new ToolExecutor(tracker, config);
 
-    const { entry: sessionEntry } = beginSession({
-        workspacePath: config.codebasePath,
-        mode: "ask",
-        goal: goal.trim(),
-    });
-
-    const tools = {
-        ...createReadOnlyTools(executor),
-        ...createWebTools(tracker),
-        ...createSessionTools(config.codebasePath),
-    };
-
-    const instructions = [
-        `Workspace root: ${config.codebasePath}`,
-        "You are operating in a READ-ONLY context. File changes, tool installations, or command executions are disabled.",
-        customAstraInstruction,
-    ].join("\n");
-
-    const optimizedModel = await getAgentModel(sessionEntry.id);
-
-    const agent = new ToolLoopAgent({
-        model: optimizedModel,
-        stopWhen: stepCountIs(25),
-        instructions,
-        tools,
-    });
-
-    let resultText = "";
-    const retryConfig = getRetryConfig();
-
     try {
-        resultText = await withAiRetry(
-            () =>
-                withSpinner(
-                    {
-                        message: "Thinking...",
-                        doneMessage: "here's the answer",
-                        failMessage: "couldn't get an answer",
-                    },
-                    (ctx) => streamAgentCall(agent, goal.trim(), ctx),
-                ),
-            "The ask agent hit a provider error.",
-            {
-                enabled: retryConfig.enabled,
-                retryConfig: {
-                    maxRetries: retryConfig.maxRetries,
-                    baseDelayMs: 1000,
-                    maxDelayMs: 30000,
-                    backoffMultiplier: 2,
-                    jitter: true,
-                    maxJitterMs: 1000,
-                    version: 1,
-                } as any,
-                showProgress: retryConfig.showProgress,
-                askBeforeRetry: false,
-            },
-        );
-    } catch (error) {
-        logAndContinue("ask", error, {
-            phase: "primary-run",
-            sessionId: sessionEntry.id,
+        const { entry: sessionEntry, contextSummary } = beginSession({
+            workspacePath: config.codebasePath,
+            mode: "ask",
             goal: goal.trim(),
         });
+        recordUserMessage(sessionEntry.id, goal.trim());
 
-        const manualRetry = await promptToRetryAiCall(
-            "Automatic retries exhausted. Would you like to try once more?",
-            error,
-        );
+        const resolvedConfig = resolveProviderConfigSafe();
+        const showReasoning = (resolvedConfig?.thinking ?? "auto") !== "off";
 
-        if (manualRetry) {
-            try {
-                resultText = await withSpinner(
-                    {
-                        message: "Thinking...",
-                        doneMessage: "here's the answer",
-                        failMessage: "couldn't get an answer",
-                    },
-                    (ctx) => streamAgentCall(agent, goal.trim(), ctx),
-                );
-            } catch (finalError) {
-                logAndContinue("ask", finalError, {
-                    phase: "manual-retry",
-                    sessionId: sessionEntry.id,
-                    goal: goal.trim(),
-                });
-                markSessionInterrupted(sessionEntry.id);
-                await endSession(sessionEntry.id, tracker, "Stopped after final manual retry failed.");
-                executor.discardChanges();
-                return;
-            }
-        } else {
-            markSessionInterrupted(sessionEntry.id);
-            await endSession(sessionEntry.id, tracker, "Stopped after AI provider error (all retries exhausted).");
-            executor.discardChanges();
-            return;
-        }
-    }
+        const rawTools = {
+            ...createReadOnlyTools(executor),
+            ...createWebTools(tracker),
+            ...createSessionTools(config.codebasePath),
+        };
+        const tools = filterToolsForProfile(rawTools, resolvedConfig);
+        const scopedContext = buildCompactContextSummary(contextSummary, resolvedConfig);
 
-    const answer = resultText.trim() || "(agent returned empty response)";
+        const instructions = [
+            scopedContext ?? "",
+            `Workspace root: ${config.codebasePath}`,
+            "You are operating in a READ-ONLY context. File changes, tool installations, or command executions are disabled.",
+            customAstraInstruction,
+        ]
+            .filter(Boolean)
+            .join("\n");
 
-    console.log("\n" + renderTerminalMarkdown(answer) + "\n");
+        const optimizedModel = await getAgentModel(sessionEntry.id);
 
-    const wantsSave = await confirm({
-        message: "Do you want to save this response to a .md file in the current directory?",
-        initialValue: false,
-    });
-
-    if (isCancel(wantsSave) || !wantsSave) {
-        await endSession(sessionEntry.id, tracker, answer);
-        return;
-    }
-
-    const filename = await text({
-        message: "Filename",
-        initialValue: "response.md",
-        validate: (v) => {
-            const s = (v ?? "").trim();
-            if (!s) return "Required";
-            if (s.includes("..") || s.includes("/") || s.includes("\\"))
-                return "Do not specify path in filename";
-            if (!s.toLocaleLowerCase().endsWith(".md"))
-                return "Must end with .md";
-        },
-    });
-
-    if (isCancel(filename)) {
-        await endSession(sessionEntry.id, tracker, answer);
-        return;
-    }
-
-    config.tools.allowFileCreation = true;
-    executor.createFile(filename, asMd(goal, answer));
-    config.tools.allowFileCreation = false;
-
-    const ok = await runApprovalFlow(tracker);
-    if (!ok) {
-        await endSession(sessionEntry.id, tracker, answer);
-        return executor.discardChanges();
-    }
-
-    await withSpinner(
-        {
-            message: "Saving response...",
-            doneMessage: "response saved",
-            failMessage: "save failed",
-        },
-        async () => {
-            executor.applyApprovedFromTracker();
-        },
-    );
-
-    await endSession(sessionEntry.id, tracker, answer);
-    executor.discardChanges();
-}
-
-/* ==========================================
-   AGENT MODE ORCHESTRATOR
-   ========================================== */
-export async function runAgentMode(preCapturedGoal?: string) {
-    console.log(chalk.bold("\n   Agent mode\n"));
-
-    const preloadedModelPromise = getAgentModel();
-
-    const goal = preCapturedGoal ?? await text({
-        message: "What would you like the agent to do for you?",
-        placeholder: "Concrete task for this codebase...",
-    });
-
-    if (isCancel(goal) || !goal.trim()) return;
-
-    await preloadedModelPromise;
-
-    const config = defaultAgentConfig();
-    const tracker = new ActionTracker();
-    const executor = new ToolExecutor(tracker, config);
-
-    const approveCreatedFile = async (filePath: string): Promise<string> => {
-        const ok = await runApprovalFlow(tracker, {
-            paths: [filePath],
-            skipBatchPrompt: true,
+        const agent = new ToolLoopAgent({
+            model: optimizedModel,
+            stopWhen: stepCountIs(25),
+            instructions,
+            tools,
         });
 
-        if (!ok) {
-            executor.discardStagedPath(filePath);
-            return `User rejected creating ${filePath}. Do not modify or rely on this file unless you recreate it later.`;
-        }
+        let resultText = "";
+        const retryConfig = getRetryConfig();
 
-        const { errors } = executor.applyApprovedFromTracker();
-        if (errors.length) {
-            executor.discardStagedPath(filePath);
-            logAndContinue("agent", new Error(`Failed to apply approved file ${filePath}: ${errors.join("; ")}`), {
-                filePath,
-                errorCount: errors.length,
-                errors,
+        try {
+            resultText = await withAiRetry(
+                () =>
+                    withSpinner(
+                        {
+                            message: "Thinking...",
+                            doneMessage: "here's the answer",
+                            failMessage: "couldn't get an answer",
+                        },
+                        (ctx) => streamAgentCall(agent, goal.trim(), ctx, { showReasoning, resolvedConfig }),
+                    ),
+                "The ask agent hit a provider error.",
+                {
+                    enabled: retryConfig.enabled,
+                    retryConfig: {
+                        maxRetries: retryConfig.maxRetries,
+                        baseDelayMs: 1000,
+                        maxDelayMs: 30000,
+                        backoffMultiplier: 2,
+                        jitter: true,
+                        maxJitterMs: 1000,
+                    },
+                    showProgress: retryConfig.showProgress,
+                    askBeforeRetry: false,
+                },
+            );
+        } catch (error) {
+            logAndContinue("ask", error, {
+                phase: "primary-run",
+                sessionId: sessionEntry.id,
+                goal: goal.trim(),
             });
-            throw new Error(`Failed to apply approved file ${filePath}: ${errors.join("; ")}`);
-        }
 
-        return `Created and applied ${filePath} after user approval.`;
-    };
+            const manualRetry = await promptToRetryAiCall(
+                "Automatic retries exhausted. Would you like to try once more?",
+                error,
+            );
 
-    const resumeId = (globalThis as any).__ASTRA_RESUME_SESSION__ as string | undefined;
-    if (resumeId) delete (globalThis as any).__ASTRA_RESUME_SESSION__;
-
-    const { entry: sessionEntry, contextSummary } = beginSession({
-        workspacePath: config.codebasePath,
-        mode: "agent",
-        goal: goal.trim(),
-        resumeSessionId: resumeId,
-    });
-
-    if (resumeId) {
-        console.log(chalk.dim("\n   Resuming previous session transaction history...\n"));
-        const historicActions = readSessionActions(resumeId);
-        if (historicActions.length > 0) {
-            executor.hydrateFromActions(historicActions);
-        }
-    }
-
-    const tools = {
-        ...createAgentTools(executor, { afterCreateFile: approveCreatedFile }),
-        ...createSessionTools(config.codebasePath),
-        ...createWebTools(tracker),
-    };
-
-    const instructions = contextSummary
-    ? [
-          contextSummary,
-          `Workspace root: ${config.codebasePath}`,
-          "All mutations are staged until approval.",
-          "You have access to historical state updates loaded in the overlay loop.",
-          customAstraInstruction,
-      ].join("\n")
-    : [
-          `Workspace root: ${config.codebasePath}`,
-          "All mutations are staged until approval.",
-          customAstraInstruction,
-      ].join("\n");
-
-    const optimizedModel = await getAgentModel(sessionEntry.id);
-
-    const agent = new ToolLoopAgent({
-        model: optimizedModel,
-        stopWhen: stepCountIs(50),
-        instructions,
-        tools,
-    });
-
-    let resultText = "";
-    const retryConfig = getRetryConfig();
-
-    try {
-        resultText = await withAiRetry(
-            () =>
-                withSpinner(
-                    {
-                        message: "Agent is working on your task...",
-                        doneMessage: "done",
-                        failMessage: "something went wrong",
-                    },
-                    (ctx) => streamAgentCall(agent, goal.trim(), ctx),
-                ),
-            "The agent hit a provider error.",
-            {
-                enabled: retryConfig.enabled,
-                retryConfig: {
-                    maxRetries: retryConfig.maxRetries,
-                    baseDelayMs: 1000,
-                    maxDelayMs: 30000,
-                    backoffMultiplier: 2,
-                    jitter: true,
-                    maxJitterMs: 1000,
-                    version: 1,
-                } as any,
-                showProgress: retryConfig.showProgress,
-                askBeforeRetry: false,
-            },
-        );
-    } catch (error) {
-        logAndContinue("agent", error, {
-            phase: "primary-run",
-            sessionId: sessionEntry.id,
-            goal: goal.trim(),
-        });
-
-        const manualRetry = await promptToRetryAiCall(
-            "Automatic retries exhausted. Would you like to try once more?",
-            error,
-        );
-
-        if (manualRetry) {
-            try {
-                resultText = await withSpinner(
-                    {
-                        message: "Agent is working on your task...",
-                        doneMessage: "done",
-                        failMessage: "something went wrong",
-                    },
-                    (ctx) => streamAgentCall(agent, goal.trim(), ctx),
-                );
-            } catch (finalError) {
-                logAndContinue("agent", finalError, {
-                    phase: "manual-retry",
-                    sessionId: sessionEntry.id,
-                    goal: goal.trim(),
-                });
-                markSessionInterrupted(sessionEntry.id);
-                await endSession(sessionEntry.id, tracker, "Stopped after final manual retry failed.");
-                executor.discardChanges();
-                return;
-            }
-        } else {
-            markSessionInterrupted(sessionEntry.id);
-            await endSession(sessionEntry.id, tracker, "Stopped after AI provider error (all retries exhausted).");
-            executor.discardChanges();
-            return;
-        }
-    }
-
-    const ok = await runApprovalFlow(tracker);
-    if (!ok) {
-        await endSession(sessionEntry.id, tracker, resultText || "(no response)");
-        executor.discardChanges();
-        return;
-    }
-
-    await withSpinner(
-        {
-            message: "Applying approved changes...",
-            doneMessage: "all changes applied",
-            failMessage: "some operations failed",
-        },
-        async () => {
-            const { errors } = executor.applyApprovedFromTracker();
-            if (errors.length) {
-                logAndContinue("agent", new Error("Some apply operations failed"), {
-                    phase: "apply-changes",
-                    sessionId: sessionEntry.id,
-                    errorCount: errors.length,
-                    errors,
-                });
-                console.log(chalk.red("\nSome operations reported errors:\n"));
-                for (const e of errors) {
-                    console.log(chalk.red(`   - ${e}`));
+            if (manualRetry) {
+                try {
+                    resultText = await withSpinner(
+                        {
+                            message: "Thinking...",
+                            doneMessage: "here's the answer",
+                            failMessage: "couldn't get an answer",
+                        },
+                        (ctx) => streamAgentCall(agent, goal.trim(), ctx, { showReasoning, resolvedConfig }),
+                    );
+                } catch (finalError) {
+                    logAndContinue("ask", finalError, {
+                        phase: "manual-retry",
+                        sessionId: sessionEntry.id,
+                        goal: goal.trim(),
+                    });
+                    markSessionInterrupted(sessionEntry.id);
+                    await endSession(sessionEntry.id, tracker, "Stopped after final manual retry failed.");
+                    executor.discardChanges();
+                    return;
                 }
             } else {
-                console.log(chalk.green("\nApplied.\n"));
+                markSessionInterrupted(sessionEntry.id);
+                await endSession(sessionEntry.id, tracker, "Stopped after AI provider error (all retries exhausted).");
+                executor.discardChanges();
+                return;
             }
-        },
-    );
+        }
 
-    await endSession(sessionEntry.id, tracker, resultText || "(no response)");
-    executor.discardChanges();
+        const answer = resultText.trim() || "(agent returned empty response)";
+        if (!resultText.trim()) {
+            console.log(chalk.dim(`\n${answer}\n`));
+        }
+        recordAgentMessage(sessionEntry.id, answer);
+
+        const wantsSave = await confirm({
+            message: "Do you want to save this response to a .md file in the current directory?",
+            initialValue: false,
+        });
+
+        if (isCancel(wantsSave) || !wantsSave) {
+            await endSession(sessionEntry.id, tracker, answer);
+            return;
+        }
+
+        const filename = await text({
+            message: "Filename",
+            initialValue: "response.md",
+            validate: (v) => {
+                const s = (v ?? "").trim();
+                if (!s) return "Required";
+                if (s.includes("..") || s.includes("/") || s.includes("\\"))
+                    return "Do not specify path in filename";
+                if (!s.toLocaleLowerCase().endsWith(".md"))
+                    return "Must end with .md";
+            },
+        });
+
+        if (isCancel(filename)) {
+            await endSession(sessionEntry.id, tracker, answer);
+            return;
+        }
+
+        const cleanName = filename.trim();
+        config.tools.allowFileCreation = true;
+        executor.createFile(cleanName, asMd(goal, answer));
+        config.tools.allowFileCreation = false;
+
+        const ok = await runApprovalFlow(tracker);
+        if (!ok) {
+            await endSession(sessionEntry.id, tracker, answer);
+            executor.discardChanges();
+            return;
+        }
+
+        await withSpinner(
+            {
+                message: "Saving response...",
+                doneMessage: "response saved",
+                failMessage: "save failed",
+            },
+            async () => {
+                const { errors } = executor.applyApprovedFromTracker();
+                if (errors.length > 0) {
+                    logAndContinue("ask", new Error(`Failed to save ${cleanName}: ${errors.join("; ")}`), {
+                        cleanName,
+                        errors,
+                    });
+                    console.log(chalk.red(`\nFailed to save ${cleanName}: ${errors.join("; ")}\n`));
+                }
+            },
+        );
+
+        await endSession(sessionEntry.id, tracker, answer);
+        executor.discardChanges();
+    } finally {
+        flushSessionStore();
+    }
 }

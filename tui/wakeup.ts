@@ -1,6 +1,7 @@
 import { select, isCancel, confirm } from "@clack/prompts";
 import chalk from "chalk";
 import figlet from "figlet";
+import { getEnv, isLocalProvider, resolveProviderConfigSafe } from "../ai";
 import { runCliMode } from "../modes/cli";
 import { getResumableSession, formatSessionLine } from "../session";
 import { withSpinner } from "./spinner"; // Custom high-fidelity spinner
@@ -80,6 +81,32 @@ function buildStarSidebar(stars: Star[], lineCount: number, time: number): strin
 
 let _starField: Star[] | null = null;
 
+function getActiveProviderSummary(): string {
+    const resolved = resolveProviderConfigSafe();
+    if (!resolved) return "Not configured (run: astra setup)";
+
+    if (isLocalProvider(resolved.provider)) {
+        const backend = resolved.backend ?? resolved.provider;
+        return resolved.modelId
+            ? `Local (${backend}) · ${resolved.modelId}`
+            : `Local (${backend}) · no model set`;
+    }
+
+    if (resolved.provider === "sandbox") {
+        return `Sandbox · ${resolved.modelId}`;
+    }
+
+    if (resolved.modelId && getEnv("OPENROUTER_API_KEY")) {
+        return `OpenRouter · ${resolved.modelId}`;
+    }
+
+    if (getEnv("OPENROUTER_API_KEY")) {
+        return "OpenRouter · no default model";
+    }
+
+    return "Not configured (run: astra setup)";
+}
+
 /**
  * Prints the banner with clean typographic metadata grids mirroring Claude's desktop layout.
  */
@@ -97,10 +124,21 @@ function drawBanner(ascii: string, phase: number, time: number): void {
         console.log(`  ${chalk.bold.hex(color)(line)}  ${sidebar[i]}`);
     });
 
+    const providerSummary = getActiveProviderSummary();
+    const lineText = `Version ${pkg.version} │ ● ${providerSummary}`;
+    const maxInner = 56;
+    const clipped = lineText.length > maxInner ? lineText.slice(0, maxInner - 1) + "…" : lineText;
+    const pad = " ".repeat(Math.max(0, maxInner - clipped.length));
+    const dotIdx = clipped.indexOf("●");
+    const rendered =
+        dotIdx === -1
+            ? C.dim(clipped)
+            : `${C.dim(clipped.slice(0, dotIdx))}${chalk.hex("#34d399")("●")}${C.dim(clipped.slice(dotIdx + 1))}`;
+
     // Claude UX refinement: Structured, framed sub-metadata block
     console.log(`\n  ${C.border("┌────────────────────────────────────────────────────────────┐")}`);
     console.log(`  ${C.border("│")}  ${C.brand("ASTRA")} ${C.dim("•")} ${C.text("AI-Native Development Environment")}                 ${C.border("│")}`);
-    console.log(`  ${C.border("│")}  ${C.dim(`Version ${pkg.version}`)} ${C.dim("│")} ${C.success("● Online")} ${C.dim(" ")}                                ${C.border("│")}`);
+    console.log(`  ${C.border("│")}  ${rendered}${pad}  ${C.border("│")}`);
     console.log(`  ${C.border("└────────────────────────────────────────────────────────────┘")}\n`);
 }
 
@@ -176,11 +214,14 @@ export async function runWakeup() {
             });
             
             if (!isCancel(resume) && resume) {
+                delete (globalThis as any).__ASTRA_SKIP_AUTO_RESUME__;
                 (globalThis as any).__ASTRA_RESUME_SESSION__ = recent.id;
                 console.log(`\n  ${C.dim("› Re-attaching to execution context...")}\n`);
                 await runCliMode();
                 continue;
             }
+            delete (globalThis as any).__ASTRA_RESUME_SESSION__;
+            (globalThis as any).__ASTRA_SKIP_AUTO_RESUME__ = true;
             console.log(); // Spacing if rejected
         }
 

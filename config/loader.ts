@@ -225,6 +225,37 @@ export function reloadConfig(): AstraConfig {
   return loadConfig(true).config;
 }
 
+/**
+ * Atomically update `<configDir>/astra.json`, preserving all existing keys
+ * and `{env:}` / `{file:}` variable placeholders without expanding them into plaintext.
+ */
+export function updateGlobalConfig(
+  mutator: (current: AstraConfig) => AstraConfig | void
+): AstraConfig {
+  const targetPath = getGlobalConfigPath();
+  const dir = getConfigDir();
+
+  let current: AstraConfig = {};
+  if (fs.existsSync(targetPath)) {
+    const raw = fs.readFileSync(targetPath, "utf8");
+    if (raw.trim()) {
+      current = parseConfigText(raw, `global (${targetPath})`);
+    }
+  }
+
+  // Deep clone before passing to mutator so callers can safely mutate nested objects
+  const working = JSON.parse(JSON.stringify(current)) as AstraConfig;
+  const returned = mutator(working);
+  const next = returned ?? working;
+
+  fs.mkdirSync(dir, { recursive: true });
+  const tempPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tempPath, JSON.stringify(next, null, 2) + "\n", "utf8");
+  fs.renameSync(tempPath, targetPath);
+
+  return reloadConfig();
+}
+
 // ── Legacy ~/.astra/.env migration ─────────────────────────────────────────
 
 /** Minimal .env parser (no inline comment handling beyond `#` at line start). */

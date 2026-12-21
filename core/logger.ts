@@ -19,14 +19,20 @@
 
 import fs from "fs";
 import path from "path";
-import { getConfigDir } from "../ai/config-loader";
+import { getConfigDir as getResolvedConfigDir } from "../config/index.ts";
 
 // ── Constants ──────────────────────────────────────────────────────────────
 
-const LOG_DIR = path.join(getConfigDir(), "logs");
-const LOG_FILE = path.join(LOG_DIR, "astra.log");
 const MAX_LOG_BYTES = 5 * 1024 * 1024; // 5 MiB — rotate when exceeded
 const MAX_LOG_BACKUPS = 3;              // keep .1, .2, .3
+
+function getLogDir(): string {
+  return path.join(getResolvedConfigDir(), "logs");
+}
+
+function getLogFile(): string {
+  return path.join(getLogDir(), "astra.log");
+}
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -141,7 +147,7 @@ class ErrorLogger {
    * Return the absolute path of the active log file.
    */
   getLogFilePath(): string {
-    return LOG_FILE;
+    return getLogFile();
   }
 
   // ── Internals ──────────────────────────────────────────────────────────
@@ -175,31 +181,33 @@ class ErrorLogger {
 
     // 3. Synchronous file write — guarantees the entry is on disk
     //    before the process can exit (async appendFile was losing entries).
+    const logFile = getLogFile();
     try {
       this.ensureDir();
-      this.rotateIfNeeded();
+      this.rotateIfNeeded(logFile);
       const line = JSON.stringify(entry) + "\n";
-      fs.appendFileSync(LOG_FILE, line);
+      fs.appendFileSync(logFile, line);
     } catch (err) {
       // Logging must never crash the application.
       // Warn once so the user knows file logging is broken.
       if (!this.dirWarned) {
         this.dirWarned = true;
         console.error(
-          `[Logger] Cannot write to log file ${LOG_FILE}: ${(err as Error).message}`,
+          `[Logger] Cannot write to log file ${logFile}: ${(err as Error).message}`,
         );
       }
     }
   }
 
   private ensureDir(): void {
-    if (this.dirEnsured) return;
+    const logDir = getLogDir();
+    if (this.dirEnsured && fs.existsSync(logDir)) return;
     try {
-      if (!fs.existsSync(LOG_DIR)) {
-        fs.mkdirSync(LOG_DIR, { recursive: true });
+      if (!fs.existsSync(logDir)) {
+        fs.mkdirSync(logDir, { recursive: true });
       }
       // Verify the directory is actually writable
-      fs.accessSync(LOG_DIR, fs.constants.W_OK);
+      fs.accessSync(logDir, fs.constants.W_OK);
       this.dirEnsured = true;
     } catch (err) {
       this.dirEnsured = false;
@@ -208,16 +216,16 @@ class ErrorLogger {
     }
   }
 
-  private rotateIfNeeded(): void {
+  private rotateIfNeeded(logFile: string): void {
     try {
-      if (!fs.existsSync(LOG_FILE)) return;
-      const stat = fs.statSync(LOG_FILE);
+      if (!fs.existsSync(logFile)) return;
+      const stat = fs.statSync(logFile);
       if (stat.size < MAX_LOG_BYTES) return;
 
       // Rotate: astra.log.3 is discarded, .2→.3, .1→.2, .1←astra.log
       for (let i = MAX_LOG_BACKUPS; i >= 1; i--) {
-        const from = i === 1 ? LOG_FILE : `${LOG_FILE}.${i - 1}`;
-        const to = `${LOG_FILE}.${i}`;
+        const from = i === 1 ? logFile : `${logFile}.${i - 1}`;
+        const to = `${logFile}.${i}`;
         if (fs.existsSync(from)) {
           try { if (fs.existsSync(to)) fs.unlinkSync(to); } catch { /* ignore */ }
           try { fs.renameSync(from, to); } catch { /* ignore */ }

@@ -5,17 +5,31 @@ import { ActionTracker } from "./action-tracker";
 import { ToolExecutor } from "./tool-executor";
 import { createAgentTools } from "./agent-tools";
 import { stepCountIs, ToolLoopAgent } from "ai";
-import { getAgentModel, withAiRetry, getRetryConfig } from "../../ai";
+import {
+    getAgentModel,
+    getRetryConfig,
+    resolveProviderConfigSafe,
+    withAiRetry,
+} from "../../ai";
 import { renderTerminalMarkdown } from "../../tui/terminal-md";
 import { runApprovalFlow } from "./approval";
 import { withSpinner } from "../../tui/spinner";
 import type { SpinnerContext, LanguageModelUsage } from "../../tui/spinner";
 import {
+    BROWSER_AUTOMATION_INSTRUCTION,
+    buildCompactContextSummary,
+    filterToolsForProfile,
+    getLocalToolProfileNotice,
+    isBrowserAutomationRequest,
+    streamAgentResponse,
+} from "../stream-helpers.ts";
+import {
     beginSession,
     endSession,
     markSessionInterrupted,
-    formatSessionLine,
     readSessionActions,
+    recordUserMessage,
+    recordAgentMessage,
     flushSessionStore,
 } from "../../session";
 import { createSessionTools } from "../../session/session-tools";
@@ -26,7 +40,12 @@ import { McpProxyManager } from "../mcp/manager";
 import { createNativeBrowserTools } from "./browser-tools";
 import { BrowserService } from "./browser-service";
 
-const customAstraInstruction = 
+const compactLocalAstraInstruction =
+    "You are Astra, an AI-native coding CLI assistant. Always identify yourself exclusively as Astra.\n" +
+    "All file changes are staged until approval. Prefer 'replace_in_file' over 'modify_file' for targeted edits. " +
+    "If you repeat identical tool calls without progress, stop and explain cleanly.";
+
+const customAstraInstruction =
     "You are Astra, an AI-native development CLI companion tool built to help " +
     "the user navigate, analyze, and build within their workspace codebase. If the user asks " +
     "who you are, what your name is, or what model you are running on, you must always identify " +
@@ -135,35 +154,25 @@ async function streamAgentCall(
     agent: any,
     prompt: string,
     ctx: SpinnerContext,
+    options: { showReasoning: boolean; resolvedConfig?: ReturnType<typeof resolveProviderConfigSafe> },
 ): Promise<string> {
-    const stepTimingState = { 
+    const stepTimingState = {
         lastStepTimestamp: Date.now(),
-        repeatedCallsCount: new Map<string, number>()
+        repeatedCallsCount: new Map<string, number>(),
     };
 
-    const streamResult = await agent.stream({
-        prompt,
+    return streamAgentResponse(agent, prompt, ctx, {
+        showReasoning: options.showReasoning,
         onStepFinish: createStepFinishHandler(ctx, stepTimingState),
+        resolvedConfig: options.resolvedConfig,
     });
-
-    let accumulated = "";
-
-    for await (const chunk of streamResult.textStream) {
-        accumulated += chunk;
-        ctx.writeStreamChunk(chunk);
-    }
-
-    if (accumulated.trim()) {
-        ctx.logStep(""); 
-    }
-
-    return accumulated;
 }
 
 export async function runAgentMode(preCapturedGoal?: string) {
     console.log(chalk.bold("\n   Agent mode\n"));
 
     const preloadedModelPromise = getAgentModel();
+    preloadedModelPromise.catch(() => {});
 
     const goal = preCapturedGoal ?? await text({
         message: "What would you like the agent to do for you?",
@@ -172,11 +181,26 @@ export async function runAgentMode(preCapturedGoal?: string) {
 
     if (isCancel(goal) || !goal.trim()) return;
 
-    await preloadedModelPromise;
+    try {
+        await preloadedModelPromise;
+    } catch (modelErr) {
+        const msg = modelErr instanceof Error ? modelErr.message : String(modelErr);
+        logAndContinue("agent", modelErr, { phase: "model-init" });
+        console.error(chalk.red(`\n  ✗ ${msg}\n`));
+        process.exitCode = 1;
+        return;
+    }
 
     try {
         const mcpManager = McpProxyManager.getInstance();
-        const assembledMcpTools = await mcpManager.getAssembledTools();
+        let dynamicMcpTools: Record<string, any> = {};
+        try {
+            dynamicMcpTools = await mcpManager.getAssembledTools();
+        } catch (mcpError: any) {
+            logAndContinue("agent", new Error("Dynamic MCP injection encountered an isolated error"), {
+                error: mcpError?.message ?? String(mcpError),
+            });
+        }
 
         const config = defaultAgentConfig();
         const tracker = new ActionTracker();
@@ -231,9 +255,15 @@ export async function runAgentMode(preCapturedGoal?: string) {
         };
 
         const approveComponentInstall = async (componentName: string, installationPath: string): Promise<string> => {
-            // ─── REMOVED THE INTERACTIVE runApprovalFlow PROMPT ───
-            
-            // Automatically apply the staged installation from the tracker
+            // Approve only the newly queued component install shell action before applying
+            const pendingShell = tracker
+                .getPendingMutations()
+                .filter((a) => a.type === "tool_execute")
+                .at(-1);
+            if (pendingShell) {
+                tracker.updateStatus(pendingShell.id, "approved", true);
+            }
+
             const { errors } = executor.applyApprovedFromTracker();
             if (errors.length) {
                 logAndContinue("agent", new Error(`Failed to apply approved component install: ${errors.join("; ")}`), {
@@ -255,6 +285,7 @@ export async function runAgentMode(preCapturedGoal?: string) {
             goal: goal.trim(),
             resumeSessionId: resumeId,
         });
+        recordUserMessage(sessionEntry.id, goal.trim());
 
         if (resumeId) {
             console.log(chalk.dim("\n   Resuming previous session transaction history...\n"));
@@ -265,69 +296,80 @@ export async function runAgentMode(preCapturedGoal?: string) {
         }
 
         function wrapToolsWithTimeout(rawTools: Record<string, any>, timeoutMs: number) {
-        const wrapped: Record<string, any> = {};
-        for (const [key, toolInstance] of Object.entries(rawTools)) {
-            if (toolInstance && typeof toolInstance === "object" && "execute" in toolInstance) {
-                const originalExecute = toolInstance.execute;
-                wrapped[key] = {
-                    ...toolInstance,
-                    execute: async (args: any, context: any) => {
-                        const timeoutPromise = new Promise((_, reject) =>
-                            setTimeout(() => reject(new Error(`Execution exceeded safe gateway limit of ${timeoutMs / 1000}s.`)), timeoutMs)
-                        );
-                        try {
-                            return await Promise.race([originalExecute(args, context), timeoutPromise]);
-                        } catch (err: any) {
-                            return `Tool execution halted: ${err.message} Try using a local native shell command or alternative primitive approach.`;
-                        }
-                    }
-                };
-            } else {
-                wrapped[key] = toolInstance;
+            const wrapped: Record<string, any> = {};
+            for (const [key, toolInstance] of Object.entries(rawTools)) {
+                if (toolInstance && typeof toolInstance === "object" && "execute" in toolInstance) {
+                    const originalExecute = toolInstance.execute;
+                    wrapped[key] = {
+                        ...toolInstance,
+                        execute: async (args: any, context: any) => {
+                            let timer: ReturnType<typeof setTimeout> | undefined;
+                            const timeoutPromise = new Promise((_, reject) => {
+                                timer = setTimeout(
+                                    () => reject(new Error(`Execution exceeded safe gateway limit of ${timeoutMs / 1000}s.`)),
+                                    timeoutMs,
+                                );
+                                timer.unref?.();
+                            });
+                            try {
+                                return await Promise.race([originalExecute(args, context), timeoutPromise]);
+                            } catch (err: any) {
+                                return `Tool execution halted: ${err?.message ?? String(err)} Try using a local native shell command or alternative primitive approach.`;
+                            } finally {
+                                if (timer) clearTimeout(timer);
+                            }
+                        },
+                    };
+                } else {
+                    wrapped[key] = toolInstance;
+                }
             }
-        }
-        return wrapped;
-    }
-
-        let dynamicMcpTools: Record<string, any> = {};
-        try {
-            dynamicMcpTools = await McpProxyManager.getInstance().getAssembledTools();
-        } catch (mcpError: any) {
-            logAndContinue("agent", new Error("Dynamic MCP injection encountered an isolated error"), {
-                error: mcpError.message
-            });
+            return wrapped;
         }
 
-        const tools = {
+        const resolvedConfig = resolveProviderConfigSafe();
+        const isUiOrSiteRequest = /build.*(site|page|dashboard|interface|app|ui|frontend|view|screen)|create.*(landing|component|layout)/i.test(goal);
+        const isBrowserRequest = isBrowserAutomationRequest(goal);
+        const includeBrowserTools =
+            (resolvedConfig?.resolvedToolProfile ?? "full") === "full" || isBrowserRequest;
+        const showReasoning = (resolvedConfig?.thinking ?? "auto") !== "off";
+        const profileNotice = getLocalToolProfileNotice(resolvedConfig, {
+            browserToolsEnabled: isBrowserRequest && (resolvedConfig?.resolvedToolProfile ?? "full") === "core",
+        });
+
+        const wrappedMcpTools = wrapToolsWithTimeout(dynamicMcpTools, 60_000);
+        const rawTools = {
             ...createAgentTools(executor, { afterCreateFile: approveCreatedFile, afterQueueComponentInstall: approveComponentInstall, afterMutation: approveMutation }),
             ...createSessionTools(config.codebasePath),
             ...createWebTools(tracker),
-            ...dynamicMcpTools,
-            ...assembledMcpTools,
-            ...createNativeBrowserTools(),
+            ...wrappedMcpTools,
+            ...(includeBrowserTools ? createNativeBrowserTools() : {}),
         };
-
-        const isUiOrSiteRequest = /build.*(site|page|dashboard|interface|app|ui|frontend|view|screen)|create.*(landing|component|layout)/i.test(goal);
+        const tools = filterToolsForProfile(rawTools, resolvedConfig, {
+            isUiRequest: isUiOrSiteRequest,
+            isBrowserRequest,
+            dynamicMcpNames: Object.keys(wrappedMcpTools),
+        });
 
         const uiTriggerInstruction = isUiOrSiteRequest 
       ? "CRITICAL: You are building or adjusting a visual user interface. You MUST execute 'query_global_design_system' to gather layouts/typography scales, and use 'fetch_premium_ui_component' to install any required core elements, structural layouts, or animation blocks BEFORE generating any page or view code. Once a component is installed, use 'list_files' or 'read_file' to check its structure so you can import it accurately." 
       : "";
 
-        const instructions = contextSummary
-        ? [
-              contextSummary,
-              `Workspace root: ${config.codebasePath}`,
-              "All mutations are staged until approval.",
-              "You have access to historical state updates loaded in the overlay loop.",
-              uiTriggerInstruction,
-              customAstraInstruction,
-          ].join("\n")
-        : [
-              `Workspace root: ${config.codebasePath}`,
-              "All mutations are staged until approval.",
-              uiTriggerInstruction,
-              customAstraInstruction,
-          ].join("\n");
+        const scopedContext = buildCompactContextSummary(contextSummary, resolvedConfig);
+        const useCompactInstruction = resolvedConfig?.resolvedToolProfile === "core" && !isUiOrSiteRequest;
+        const baseInstruction = useCompactInstruction ? compactLocalAstraInstruction : customAstraInstruction;
+
+        const instructions = [
+            scopedContext ?? "",
+            `Workspace root: ${config.codebasePath}`,
+            useCompactInstruction ? "" : "All mutations are staged until approval.",
+            useCompactInstruction ? "" : "You have access to historical state updates loaded in the overlay loop.",
+            includeBrowserTools ? BROWSER_AUTOMATION_INSTRUCTION : "",
+            uiTriggerInstruction,
+            baseInstruction,
+        ]
+            .filter(Boolean)
+            .join("\n");
 
         const optimizedModel = await getAgentModel(sessionEntry.id);
 
@@ -341,6 +383,10 @@ export async function runAgentMode(preCapturedGoal?: string) {
         let resultText = "";
         const retryConfig = getRetryConfig();
 
+        if (profileNotice) {
+            console.log(profileNotice);
+        }
+
         try {
             resultText = await withAiRetry(
                 () =>
@@ -350,7 +396,7 @@ export async function runAgentMode(preCapturedGoal?: string) {
                             doneMessage: "done",
                             failMessage: "something went wrong",
                         },
-                        (ctx) => streamAgentCall(agent, goal.trim(), ctx),
+                        (ctx) => streamAgentCall(agent, goal.trim(), ctx, { showReasoning, resolvedConfig }),
                     ),
                 "The agent hit a provider error.",
                 {
@@ -388,7 +434,7 @@ export async function runAgentMode(preCapturedGoal?: string) {
                             doneMessage: "done",
                             failMessage: "something went wrong",
                         },
-                        (ctx) => streamAgentCall(agent, goal.trim(), ctx),
+                        (ctx) => streamAgentCall(agent, goal.trim(), ctx, { showReasoning, resolvedConfig }),
                     );
                 } catch (finalError) {
                     logAndContinue("agent", finalError, {
@@ -407,6 +453,10 @@ export async function runAgentMode(preCapturedGoal?: string) {
                 executor.discardChanges();
                 return;
             }
+        }
+
+        if (resultText.trim()) {
+            recordAgentMessage(sessionEntry.id, resultText.trim());
         }
 
         const ok = await runApprovalFlow(tracker);

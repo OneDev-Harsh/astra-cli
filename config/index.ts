@@ -12,10 +12,12 @@ export {
   getConfigSources,
   reloadConfig,
   loadConfig,
+  updateGlobalConfig,
   getGlobalConfigPath,
   getConfigDir,
   findProjectConfigPath,
   migrateLegacyEnv,
+  deepMerge,
 } from "./loader.ts";
 export type { ConfigSource, MigrationResult } from "./loader.ts";
 export { substituteConfig, substituteValue } from "./variables.ts";
@@ -24,4 +26,8 @@ export {
   getSchemaJson,
   ASTRA_CONFIG_SCHEMA_ID,
   ASTRA_CONFIG_SCHEMA_URL,
+  PROVIDER_TYPES,
+  LOCAL_BACKENDS,
+  TOOL_PROFILES,
+  THINKING_MODES,
 } from "./schema.ts";

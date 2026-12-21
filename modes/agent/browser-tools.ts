@@ -19,47 +19,133 @@ import { logAndContinue } from "../../core/logger";
  * • Actions wait for stability before returning (no flaky race conditions).
  * • Screenshots, downloads, and multi-tab operations are first-class.
  */
+/**
+ * Normalize a URL — add https:// if no protocol is present.
+ * Handles edge cases like "localhost:3000", "127.0.0.1:8080", etc.
+ */
+export function normalizeUrl(input: string): string {
+    const trimmed = input.trim();
+    if (!trimmed) throw new Error("URL cannot be empty.");
+
+    if (/^https?:\/\//i.test(trimmed)) return trimmed;
+    if (/^file:\/\//i.test(trimmed)) return trimmed;
+
+    if (/^localhost/i.test(trimmed) || /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}/.test(trimmed)) {
+        return `http://${trimmed}`;
+    }
+
+    return `https://${trimmed}`;
+}
+
+/**
+ * Resolve a screenshot output path safely within the active workspace root.
+ */
+export function resolveBrowserFilePath(filePath: string, workspaceRoot = process.cwd()): string {
+    const root = path.resolve(workspaceRoot);
+    const abs = path.isAbsolute(filePath)
+        ? path.resolve(filePath)
+        : path.resolve(root, filePath);
+    const rel = path.relative(root, abs);
+    if (rel.startsWith("..") || path.isAbsolute(rel)) {
+        throw new Error(`Security Exception: Screenshot path is outside workspace: ${filePath}`);
+    }
+    return abs;
+}
+
+/**
+ * Parse a selector string into a Playwright-compatible selector.
+ */
+export function parseSelector(raw: string): string {
+    const trimmed = raw.trim();
+
+    if (trimmed.startsWith("xpath=")) {
+        return trimmed;
+    }
+
+    const roleMatch = trimmed.match(/^role\s*=\s*([\w-]+)(?:\[name=(?:"([^"]+)"|'([^']+)')\])?$/i);
+    if (roleMatch) {
+        const role = roleMatch[1];
+        const name = roleMatch[2] ?? roleMatch[3];
+        if (name !== undefined) {
+            const escaped = name.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+            return `role=${role}[name="${escaped}"]`;
+        }
+        return `role=${role}`;
+    }
+
+    const textMatch = trimmed.match(/^text\s*=\s*(?:"([\s\S]+)"|'([\s\S]+)'|(.+))$/i);
+    if (textMatch) {
+        const val = textMatch[1] ?? textMatch[2] ?? textMatch[3] ?? "";
+        return `text=${val}`;
+    }
+
+    const ariaMatch = trimmed.match(/^aria\s*=\s*(?:"([\s\S]+)"|'([\s\S]+)'|(.+))$/i);
+    if (ariaMatch) {
+        const val = (ariaMatch[1] ?? ariaMatch[2] ?? ariaMatch[3] ?? "")
+            .replace(/\\/g, "\\\\")
+            .replace(/"/g, '\\"');
+        return `[aria-label="${val}"]`;
+    }
+
+    return trimmed;
+}
+
+const NAMED_PLAYWRIGHT_KEYS = new Set([
+    "Enter", "Tab", "Escape", "Backspace", "Delete", "Insert", "CapsLock",
+    "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight",
+    "Home", "End", "PageUp", "PageDown",
+    "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
+    "Shift", "Control", "Alt", "Meta", "Space", "ControlOrMeta",
+    "Numpad0", "Numpad1", "Numpad2", "Numpad3", "Numpad4",
+    "Numpad5", "Numpad6", "Numpad7", "Numpad8", "Numpad9",
+    "NumpadAdd", "NumpadSubtract", "NumpadMultiply", "NumpadDivide",
+    "NumpadDecimal", "NumpadEnter",
+    "Backquote", "Minus", "Equal", "BracketLeft", "BracketRight",
+    "Backslash", "Semicolon", "Quote", "Comma", "Period", "Slash",
+]);
+
+/**
+ * Validate a Playwright keyboard key or key combination.
+ * Supports single keys ("Enter", "A", "."), named keys, and combos ("Control+a", "Shift+A").
+ */
+export function validateKey(key: string): string {
+    if (!key) {
+        throw new Error("Key cannot be empty.");
+    }
+
+    // Special case for single space or literal "+"
+    if (key === " " || key === "+") return key;
+
+    // Split combos carefully so trailing "+" (e.g., "Control++") works too
+    const parts: string[] = [];
+    if (key.endsWith("++")) {
+        parts.push(...key.slice(0, -2).split("+").filter(Boolean), "+");
+    } else {
+        parts.push(...key.split("+"));
+    }
+
+    if (parts.length === 0 || parts.some((p) => p.length === 0)) {
+        throw new Error(
+            `Invalid key "${key}". Must be a valid Playwright key name (e.g. Enter, Tab, a, A) or combo (e.g. Control+a).`,
+        );
+    }
+
+    for (const part of parts) {
+        const isSinglePrintable = part.length === 1 && /^[\x20-\x7e]$/.test(part);
+        if (!isSinglePrintable && !NAMED_PLAYWRIGHT_KEYS.has(part)) {
+            throw new Error(
+                `Invalid key "${part}" in "${key}". Must be a valid Playwright key name ` +
+                `(e.g. Enter, Tab, Escape, ArrowDown) or combo (e.g. Control+a, Shift+Enter).`,
+            );
+        }
+    }
+    return key;
+}
+
 export function createNativeBrowserTools() {
     const browserService = BrowserService.getInstance();
 
     // ── Helpers ─────────────────────────────────────────────────────────
-
-    /**
-     * Normalize a URL — add https:// if no protocol is present.
-     * Handles edge cases like "localhost:3000", "127.0.0.1:8080", etc.
-     */
-    function normalizeUrl(input: string): string {
-        const trimmed = input.trim();
-        if (!trimmed) throw new Error("URL cannot be empty.");
-
-        // Already has a protocol
-        if (/^https?:\/\//i.test(trimmed)) return trimmed;
-
-        // Handle file:// protocol
-        if (/^file:\/\//i.test(trimmed)) return trimmed;
-
-        // Handle special addresses (localhost, IPs, etc.)
-        if (/^localhost/i.test(trimmed) || /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}/.test(trimmed)) {
-            return `http://${trimmed}`;
-        }
-
-        // Assume https for anything else
-        return `https://${trimmed}`;
-    }
-
-    /**
-     * Resolve a file path so that relative paths are placed in a sensible
-     * location (user's Downloads or home), not Playwright's CWD.
-     * Works cross-platform (Windows, macOS, Linux).
-     */
-    function resolveFilePath(filePath: string): string {
-        if (path.isAbsolute(filePath)) return filePath;
-
-        // Use appropriate base directory per platform
-        const base =
-            process.env.HOME || process.env.USERPROFILE || process.env.HOMEPATH || process.cwd();
-        return path.join(base, filePath);
-    }
 
     /**
      * Ensure the parent directory of a file path exists.
@@ -69,77 +155,6 @@ export function createNativeBrowserTools() {
         if (!fs.existsSync(dir)) {
             fs.mkdirSync(dir, { recursive: true });
         }
-    }
-
-    /**
-     * Parse a selector string into a Playwright-compatible selector.
-     *
-     * Supported formats:
-     * • CSS selectors: `#id`, `.class`, `[attr="val"]`, `div > span`
-     * • Text selectors: `text=Click Me`, `text="Click Me"`
-     * • ARIA shorthand: `aria=Search` → `[aria-label="Search"]`
-     * • XPath: `xpath=//div[@class='foo']`
-     * • Role + name: `role=button[name="Submit"]`
-     */
-    function parseSelector(raw: string): string {
-        const trimmed = raw.trim();
-
-        // XPath selector
-        if (trimmed.startsWith("xpath=")) {
-            return trimmed; // Playwright supports xpath= prefix natively
-        }
-
-        // Role selector: role=button[name="Submit"]
-        const roleMatch = trimmed.match(/^role\s*=\s*(\w+)(?:\[name="([^"]+)"\])?$/i);
-        if (roleMatch) {
-            const role = roleMatch[1];
-            const name = roleMatch[2];
-            return name ? `role=${role}[name="${name}"]` : `role=${role}`;
-        }
-
-        // Text selector: text=... or text="..."
-        const textMatch = trimmed.match(/^text\s*=\s*"?([^"]+)"?$/i);
-        if (textMatch) {
-            return `text=${textMatch[1]}`;
-        }
-
-        // ARIA shorthand: aria=label → [aria-label="label"]
-        const ariaMatch = trimmed.match(/^aria\s*=\s*"?([^"]+)"?$/i);
-        if (ariaMatch) {
-            return `[aria-label="${ariaMatch[1]}"]`;
-        }
-
-        // Otherwise treat as CSS selector
-        return trimmed;
-    }
-
-    /**
-     * Validate a Playwright keyboard key or key combination.
-     * Supports single keys ("Enter") and combos ("Control+a", "Shift+Enter").
-     */
-    function validateKey(key: string): string {
-        const validKeys = new Set([
-            "Enter", "Tab", "Escape", "Backspace", "Delete",
-            "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight",
-            "Home", "End", "PageUp", "PageDown",
-            "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
-            "Shift", "Control", "Alt", "Meta", "Space",
-            "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
-            "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m",
-            "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z",
-        ]);
-
-        // Support key combinations like "Control+a", "Shift+Enter"
-        const parts = key.split("+");
-        for (const part of parts) {
-            if (!validKeys.has(part)) {
-                throw new Error(
-                    `Invalid key "${part}" in "${key}". Must be a valid Playwright key name ` +
-                    `(e.g. Enter, Tab, Escape, ArrowDown) or combo (e.g. Control+a, Shift+Enter).`,
-                );
-            }
-        }
-        return key; // Return the original combined string for Playwright
     }
 
     /**
@@ -334,15 +349,18 @@ export function createNativeBrowserTools() {
                             );
                         };
 
+                        const escAttr = (val: string) =>
+                            val.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+
                         const bestSelector = (el: Element): string => {
                             const h = el as HTMLElement;
                             if (h.id) return `#${CSS.escape(h.id)}`;
                             const aria = h.getAttribute("aria-label");
-                            if (aria) return `[aria-label="${aria}"]`;
+                            if (aria) return `[aria-label="${escAttr(aria)}"]`;
                             const name = (h as unknown as HTMLInputElement).name;
-                            if (name) return `${h.tagName.toLowerCase()}[name="${name}"]`;
+                            if (name) return `${h.tagName.toLowerCase()}[name="${escAttr(name)}"]`;
                             const testId = h.getAttribute("data-testid");
-                            if (testId) return `[data-testid="${testId}"]`;
+                            if (testId) return `[data-testid="${escAttr(testId)}"]`;
                             // Fallback: nth-of-type for disambiguation
                             const parent = el.parentElement;
                             if (parent) {
@@ -427,16 +445,26 @@ export function createNativeBrowserTools() {
         }),
 
         browser_get_text: tool({
-            description: "Get the visible text content of the current page.",
-            inputSchema: z.object({}),
-            execute: async () => {
+            description: "Get the visible text content of the current page or a specific element.",
+            inputSchema: z.object({
+                selector: z.string().optional().describe("Optional CSS/text/aria/xpath selector. Omit for full page text."),
+            }),
+            execute: async ({ selector }) => {
                 try {
                     const page = await browserService.getPage();
-                    const text = await page.evaluate(() => {
-                        const body = document.body;
-                        if (!body) return "(no body content)";
-                        return body.innerText;
-                    });
+                    let text: string;
+                    if (selector) {
+                        const parsedSelector = parseSelector(selector);
+                        const locator = page.locator(parsedSelector).first();
+                        await locator.waitFor({ state: "attached", timeout: 10_000 });
+                        text = await locator.innerText();
+                    } else {
+                        text = await page.evaluate(() => {
+                            const body = document.body;
+                            if (!body) return "(no body content)";
+                            return body.innerText;
+                        });
+                    }
                     const cleaned = text.replace(/\n{3,}/g, "\n\n").trim();
                     const truncated = cleaned.length > 8000;
                     const result = cleaned.slice(0, 8000);
@@ -445,7 +473,7 @@ export function createNativeBrowserTools() {
                         : result || "(empty page)";
                 } catch (error) {
                     const msg = error instanceof Error ? error.message : String(error);
-                    logAndContinue("browser-get-text", error);
+                    logAndContinue("browser-get-text", error, { selector });
                     return `❌ Failed to get page text: ${msg}`;
                 }
             },
@@ -762,9 +790,9 @@ export function createNativeBrowserTools() {
             }),
             execute: async ({ filePath, fullPage }) => {
                 try {
-                    // Generate a timestamped filename if none provided
+                    // Generate a timestamped filename inside workspace root if none provided
                     const effectivePath = filePath || `screenshot-${Date.now()}.png`;
-                    const resolvedPath = resolveFilePath(effectivePath);
+                    const resolvedPath = resolveBrowserFilePath(effectivePath);
                     ensureParentDir(resolvedPath);
 
                     const page = await browserService.getPage();
@@ -801,12 +829,15 @@ export function createNativeBrowserTools() {
                     // Use Playwright's evaluate which runs in an isolated context
                     // and is NOT subject to the page's CSP (unlike new Function).
                     const result = await page.evaluate((expr: string) => {
-                        // Try as expression first, fall back to statement
+                        // Only retry parenthesized expression when direct eval hits a SyntaxError
+                        // (e.g. object literal `{ a: 1 }`), never when expr throws a runtime error.
                         try {
                             return (0, eval)(expr);
-                        } catch {
-                            // If direct eval fails, try wrapping as a return statement
-                            return (0, eval)(`(${expr})`);
+                        } catch (err) {
+                            if (err instanceof SyntaxError) {
+                                return (0, eval)(`(${expr})`);
+                            }
+                            throw err;
                         }
                     }, expression);
 

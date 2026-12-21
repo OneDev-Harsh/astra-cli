@@ -10,41 +10,393 @@ import os from "os";
 import chalk from "chalk";
 import figlet from "figlet";
 import { confirm, isCancel, select } from "@clack/prompts";
-import { exec } from "child_process";
+import { spawn } from "child_process";
 import { runAutoMode } from "./modes/auto";
+import { runAskMode } from "./modes/ask/orchestrator";
+import { runPlanMode } from "./modes/plan/orchestrator";
+import { runMultiAgentMode } from "./modes/multi/orchestrator";
 import {
-  isSandboxMode,
+  discoverLocalServers,
+  fetchModelsFromServer,
+  getEnv,
+  getLocalPreset,
   getSandboxConfigSafe,
   activateSandbox,
-  disableSandboxMode,
+  isLocalProvider,
+  LOCAL_PRESETS,
+  resolveProviderConfigSafe,
   SANDBOX_MODEL,
+  setRuntimeModelOverrides,
+  testLocalConnection,
+  type ModelOverride,
 } from "./ai";
+import { getConfig, PROVIDER_TYPES, TOOL_PROFILES, type ProviderType, type ToolProfile } from "./config/index.ts";
 import { withSpinner } from "./tui/spinner";
 import { registerProcessErrorHandlers } from "./core/logger";
 import { runAgentMode } from "./modes/agent/orchestrator";
+import { runLocalSetupFlow } from "./modes/local-setup";
+import { removeSavedProfile, switchActiveProfile } from "./modes/setup-state";
+
 registerProcessErrorHandlers();
 
 const program = new Command();
 
+function openUrlSafely(url: string): void {
+  try {
+    if (process.platform === "win32") {
+      const child = spawn("cmd", ["/c", "start", "", url], {
+        detached: true,
+        stdio: "ignore",
+      });
+      child.unref();
+    } else if (process.platform === "darwin") {
+      const child = spawn("open", [url], { detached: true, stdio: "ignore" });
+      child.unref();
+    } else {
+      const child = spawn("xdg-open", [url], { detached: true, stdio: "ignore" });
+      child.unref();
+    }
+  } catch {
+    // Non-fatal if browser opener isn't available
+  }
+}
+
 program
   .name("astra")
   .description("Astra CLI — AI-native development companion")
-  .version(pkg.version, "-v, --version", "Output the current version");
+  .version(pkg.version, "-v, --version", "Output the current version")
+  .option("--profile <name>", "Use a named provider profile from astra.json")
+  .option("--provider <provider>", `Override provider (${PROVIDER_TYPES.join(", ")})`)
+  .option("--model <model>", "Override model identifier for this run")
+  .option("--base-url <url>", "Override local OpenAI-compatible server base URL")
+  .option("--no-think", "Disable thinking/reasoning output on local models for this run")
+  .option("--tool-profile <profile>", "Tool set profile: auto, full, or core");
 
-program
-  .argument(
-    "[prompt...]",
-    "Optional direct prompt goal to execute instantly in Agent Mode",
-  )
-  .action(async (promptArray: string[]) => {
-    if (promptArray && promptArray.length > 0) {
-      const combinedGoal = promptArray.join(" ").trim();
-      if (combinedGoal) {
-        await runAgentMode(combinedGoal);
-        return;
+program.hook("preAction", () => {
+  const opts = program.opts<{
+    profile?: string;
+    provider?: string;
+    model?: string;
+    baseUrl?: string;
+    think?: boolean;
+    toolProfile?: string;
+  }>();
+
+  const overrides: ModelOverride = {};
+  if (opts.profile) overrides.profile = opts.profile;
+  if (opts.provider) {
+    const p = opts.provider.trim().toLowerCase() as ProviderType;
+    if (!PROVIDER_TYPES.includes(p)) {
+      console.error(chalk.red(`\n  ✗ Unknown provider "${opts.provider}". Supported: ${PROVIDER_TYPES.join(", ")}.\n`));
+      process.exit(1);
+    }
+    overrides.provider = p;
+  }
+  if (opts.model) overrides.model = opts.model;
+  if (opts.baseUrl) overrides.baseUrl = opts.baseUrl;
+  if (opts.think === false) overrides.noThink = true;
+  if (opts.toolProfile) {
+    const tp = opts.toolProfile.trim().toLowerCase() as ToolProfile;
+    if (!TOOL_PROFILES.includes(tp)) {
+      console.error(chalk.red(`\n  ✗ Unknown tool profile "${opts.toolProfile}". Use: auto, full, core.\n`));
+      process.exit(1);
+    }
+    overrides.toolProfile = tp;
+  }
+
+  setRuntimeModelOverrides(overrides);
+});
+
+async function runLocalDiagnostics(): Promise<void> {
+  console.log(chalk.bold("\n  Astra Local & Provider Diagnostics\n"));
+
+  const resolved = resolveProviderConfigSafe();
+  if (!resolved) {
+    console.log(chalk.yellow("  Provider status: Configuration error or invalid profile."));
+  } else if (isLocalProvider(resolved.provider)) {
+    console.log(chalk.bold("  Active provider: ") + chalk.cyan(`Local (${resolved.backend ?? resolved.provider})`));
+    if (resolved.profileName) console.log(chalk.dim(`  Profile:         ${resolved.profileName}`));
+    console.log(chalk.dim(`  Endpoint:        ${resolved.baseUrl ?? "(default)"}`));
+    console.log(chalk.dim(`  Model:           ${resolved.modelId || "(not set)"}`));
+    console.log(chalk.dim(`  Tool profile:    ${resolved.resolvedToolProfile} (configured: ${resolved.toolProfile})`));
+    console.log(chalk.dim(`  Thinking mode:   ${resolved.thinking}`));
+
+    if (resolved.modelId) {
+      const check = await withSpinner(
+        {
+          message: `Testing ${resolved.modelId}...`,
+          doneMessage: "healthy",
+          failMessage: "unreachable",
+        },
+        async () => testLocalConnection(resolved),
+      );
+      if (check.ok) {
+        console.log(chalk.green(`\n  ✔ Active local endpoint healthy (TTFT: ${check.ttftMs ?? 0}ms, models: ${check.modelCount ?? "?"})\n`));
+      } else {
+        console.log(chalk.red(`\n  ✗ ${check.error ?? "Local endpoint check failed"}`));
+        if (check.hint) console.log(chalk.dim(`    Tip: ${check.hint}`));
+        console.log();
       }
     }
+  } else if (resolved.provider === "sandbox") {
+    console.log(chalk.bold("  Active provider: ") + chalk.cyan(`Sandbox (${resolved.modelId})\n`));
+  } else {
+    const hasKey = Boolean(getEnv("OPENROUTER_API_KEY"));
+    console.log(chalk.bold("  Active provider: ") + chalk.cyan("OpenRouter (Standard)"));
+    console.log(chalk.dim(`  Model:           ${resolved.modelId || "(not set)"}`));
+    console.log(chalk.dim(`  API key:         ${hasKey ? "configured" : "missing"}\n`));
+  }
+
+  const servers = await withSpinner(
+    {
+      message: "Scanning localhost ports...",
+      doneMessage: "scan complete",
+      failMessage: "scan failed",
+    },
+    async () => discoverLocalServers(800),
+  );
+
+  if (servers.length === 0) {
+    console.log(chalk.yellow("  No local LLM servers detected running right now."));
+    console.log(chalk.dim("  Start one and re-run:"));
+    for (const preset of LOCAL_PRESETS.filter((p) => p.probePorts.length > 0)) {
+      console.log(chalk.dim(`    • ${preset.label.padEnd(26)} `) + chalk.cyan(preset.startHint));
+    }
+    console.log();
+    return;
+  }
+
+  console.log(chalk.bold("\n  Running local servers detected:\n"));
+  for (const s of servers) {
+    const modelPreview =
+      s.authRequired
+        ? "auth required (set ASTRA_LOCAL_API_KEY)"
+        : s.models.length > 0
+          ? `${s.models.length} model(s): ${s.models.slice(0, 4).join(", ")}${s.models.length > 4 ? "…" : ""}`
+          : "0 models listed";
+    console.log(
+      `    ${chalk.green("●")} ${chalk.bold(s.label)} ${chalk.dim(`(${s.baseUrl})`)} · ${s.latencyMs}ms`,
+    );
+    console.log(`      ${chalk.dim(modelPreview)}`);
+  }
+  console.log();
+}
+
+async function runLocalModelsList(): Promise<void> {
+  const resolved = resolveProviderConfigSafe();
+  if (resolved && isLocalProvider(resolved.provider) && resolved.baseUrl) {
+    try {
+      const models = await fetchModelsFromServer(
+        resolved.baseUrl,
+        resolved.apiKey,
+        resolved.backend ?? getLocalPreset("openai-compatible").backend,
+        3000,
+      );
+      if (models.length === 0) {
+        console.log(chalk.yellow(`\n  Server at ${resolved.baseUrl} returned no models.\n`));
+        return;
+      }
+      console.log(chalk.bold(`\n  Models at ${resolved.baseUrl}:\n`));
+      for (const m of models) {
+        const marker = m === resolved.modelId ? chalk.green(" ← active") : "";
+        console.log(`    • ${m}${marker}`);
+      }
+      console.log();
+      return;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(chalk.red(`\n  ✗ ${msg}\n`));
+      process.exitCode = 1;
+      return;
+    }
+  }
+
+  const servers = await discoverLocalServers(800);
+  if (servers.length === 0) {
+    console.log(chalk.yellow('\n  No active local provider configured and no servers detected. Run "astra local setup".\n'));
+    return;
+  }
+  for (const s of servers) {
+    console.log(chalk.bold(`\n  ${s.label} (${s.baseUrl}):`));
+    if (s.models.length === 0) console.log(chalk.dim("    (no models listed)"));
+    for (const m of s.models) console.log(`    • ${m}`);
+  }
+  console.log();
+}
+
+const localCmd = program
+  .command("local")
+  .description("Configure and inspect local LLM runtimes (Ollama, Unsloth, llama.cpp, LM Studio, vLLM)")
+  .action(async () => {
+    await runLocalSetupFlow({ standalone: true });
+  });
+
+localCmd
+  .command("setup")
+  .description("Run the interactive local LLM setup wizard")
+  .action(async () => {
+    await runLocalSetupFlow({ standalone: true });
+  });
+
+localCmd
+  .command("status")
+  .description("Check active provider health, local server discovery, and TTFT")
+  .action(async () => {
+    await runLocalDiagnostics();
+  });
+
+localCmd
+  .command("models")
+  .description("List models reported by the active or detected local server(s)")
+  .action(async () => {
+    await runLocalModelsList();
+  });
+
+program
+  .command("doctor")
+  .description("Alias for 'astra local status' — check provider health and local servers")
+  .action(async () => {
+    await runLocalDiagnostics();
+  });
+
+function printProfilesList(): void {
+  const cfg = getConfig();
+  const resolved = resolveProviderConfigSafe();
+  const profiles = Object.entries(cfg.profiles ?? {});
+  console.log(chalk.bold("\n  Astra Provider Profiles\n"));
+  console.log(
+    chalk.dim(
+      `  Active: ${
+        resolved
+          ? `${resolved.provider}${resolved.profileName ? ` (profile: ${resolved.profileName})` : ""} · ${resolved.modelId || "(no model)"}`
+          : "unconfigured"
+      }\n`,
+    ),
+  );
+  if (profiles.length === 0) {
+    console.log(chalk.dim('  No saved profiles. Run "astra setup" to create one.\n'));
+    return;
+  }
+  for (const [name, p] of profiles) {
+    const active = cfg.activeProfile === name ? chalk.green(" ← active") : "";
+    console.log(
+      `    • ${chalk.bold(name)}${active} — ${p.provider}${p.model ? ` · ${p.model}` : ""}${p.baseUrl ? ` (${p.baseUrl})` : ""}`,
+    );
+  }
+  console.log(chalk.dim('\n  Switch profiles: astra profile use <name | openrouter | sandbox>\n'));
+}
+
+const profileCmd = program
+  .command("profile")
+  .description("Manage saved provider/model profiles in astra.json")
+  .action(() => {
+    printProfilesList();
+  });
+
+profileCmd
+  .command("list")
+  .description("List saved provider profiles")
+  .action(() => {
+    printProfilesList();
+  });
+
+profileCmd
+  .command("use <name>")
+  .description("Switch active provider profile (or 'openrouter' / 'sandbox')")
+  .action((name: string) => {
+    try {
+      const res = switchActiveProfile(name);
+      console.log(chalk.green(`\n  ✔ Switched active configuration to "${res.name}" (${res.kind}).\n`));
+    } catch (err) {
+      console.error(chalk.red(`\n  ✗ ${err instanceof Error ? err.message : String(err)}\n`));
+      process.exitCode = 1;
+    }
+  });
+
+profileCmd
+  .command("remove <name>")
+  .description("Remove a saved provider profile from ~/.astra/astra.json")
+  .action((name: string) => {
+    const res = removeSavedProfile(name);
+    if (!res.removed) {
+      console.log(chalk.yellow(`\n  Profile "${name}" not found.\n`));
+      return;
+    }
+    console.log(
+      chalk.green(`\n  ✔ Removed profile "${name}".`) +
+        (res.clearedActive ? chalk.dim(" Active profile cleared.") : "") +
+        "\n",
+    );
+  });
+
+program
+  .option("-a, --auto", "Route prompt automatically using Auto Mode intent detection")
+  .option("-m, --mode <mode>", "Target interaction mode: agent, ask, plan, multi, auto")
+  .argument(
+    "[prompt...]",
+    "Optional direct prompt goal to execute immediately",
+  )
+  .action(async (promptArray: string[], options: { auto?: boolean; mode?: string }) => {
+    const combinedGoal = promptArray?.join(" ").trim() ?? "";
+    const targetMode = options.auto ? "auto" : options.mode?.toLowerCase();
+
+    if (targetMode) {
+      const goalArg = combinedGoal || undefined;
+      if (targetMode === "auto") return runAutoMode(goalArg);
+      if (targetMode === "ask") return runAskMode(goalArg);
+      if (targetMode === "plan") return runPlanMode(goalArg);
+      if (targetMode === "multi") return runMultiAgentMode(goalArg);
+      if (targetMode === "agent") return runAgentMode(goalArg);
+      console.error(chalk.red(`\n  ✗ Unknown mode "${options.mode}". Use: agent, ask, plan, multi, auto.\n`));
+      process.exitCode = 1;
+      return;
+    }
+
+    if (combinedGoal) {
+      await runAgentMode(combinedGoal);
+      return;
+    }
     await runWakeup();
+  });
+
+program
+  .command("auto [prompt...]")
+  .description("Run Auto Mode intent router with an optional prompt")
+  .action(async (promptArray: string[]) => {
+    const goal = promptArray?.join(" ").trim() || undefined;
+    await runAutoMode(goal);
+  });
+
+program
+  .command("agent [prompt...]")
+  .description("Run Agent Mode directly with an optional prompt")
+  .action(async (promptArray: string[]) => {
+    const goal = promptArray?.join(" ").trim() || undefined;
+    await runAgentMode(goal);
+  });
+
+program
+  .command("ask [prompt...]")
+  .description("Run Ask Mode (read-only Q&A) with an optional prompt")
+  .action(async (promptArray: string[]) => {
+    const goal = promptArray?.join(" ").trim() || undefined;
+    await runAskMode(goal);
+  });
+
+program
+  .command("plan [prompt...]")
+  .description("Run Plan Mode (plan & selective execution) with an optional prompt")
+  .action(async (promptArray: string[]) => {
+    const goal = promptArray?.join(" ").trim() || undefined;
+    await runPlanMode(goal);
+  });
+
+program
+  .command("multi [prompt...]")
+  .description("Run Multi-Agent Mode with an optional prompt")
+  .action(async (promptArray: string[]) => {
+    const goal = promptArray?.join(" ").trim() || undefined;
+    await runMultiAgentMode(goal);
   });
 
 program
@@ -90,7 +442,7 @@ program
     console.log(chalk.bold.cyan("\n  🔒 Sandbox Mode Activation\n"));
     console.log(
       chalk.dim(
-        "  Connects to the local sandbox server, fetches an API key,\n" +
+        "  Connects to the sandbox server, fetches an API key,\n" +
           `  and stores it in your OS keychain (encrypted). Model: ${SANDBOX_MODEL}\n`,
       ),
     );
@@ -164,29 +516,26 @@ program
     }
 
     const PORT = 4321;
-    const localUrl = `http://localhost:${PORT}`;
 
     try {
-      Bun.serve({
+      const server = Bun.serve({
         port: PORT,
-        fetch(req) {
+        fetch() {
           return new Response(Bun.file(gameFilePath));
         },
       });
+      const localUrl = `http://localhost:${server.port}`;
 
       console.log(
         chalk.green(`\n  ✓ Local arcade matrix listening live at ${localUrl}`),
       );
       console.log(chalk.dim("  Press [Ctrl + C] to close.\n"));
 
-      const startCmd =
-        process.platform === "win32"
-          ? "start"
-          : process.platform === "darwin"
-            ? "open"
-            : "xdg-open";
-
-      exec(`${startCmd} ${localUrl}`);
+      openUrlSafely(localUrl);
+      process.once("SIGINT", () => {
+        server.stop();
+        process.exit(0);
+      });
     } catch (err) {
       console.error(
         chalk.red(
@@ -227,7 +576,7 @@ program
       console.log(chalk.green(`\n  ✓ Data wiped from ${targetDir}`));
       console.log(
         chalk.dim("  To remove the binary: ") +
-          chalk.cyan("npm uninstall -g astra-dev-cli\n"),
+          chalk.cyan("npm uninstall -g astrabot\n"),
       );
     } catch (error) {
       console.error(chalk.red(`\n  ✗ Failed: ${(error as Error).message}\n`));

@@ -28,7 +28,57 @@ export type PermissionConfig =
   | PermissionAction
   | Record<string, PermissionRule>;
 
-// ── Providers (Phase 2) ────────────────────────────────────────────────────
+// ── Providers (Phase 2 & Local LLM Support) ────────────────────────────────
+
+export type ProviderType =
+  | "openrouter"
+  | "sandbox"
+  | "ollama"
+  | "unsloth"
+  | "llama-cpp"
+  | "lmstudio"
+  | "vllm"
+  | "openai-compatible";
+
+export type LocalBackend =
+  | "ollama"
+  | "unsloth"
+  | "llama-cpp"
+  | "lmstudio"
+  | "vllm"
+  | "openai-compatible";
+
+export type ToolProfile = "auto" | "full" | "core";
+
+export type ThinkingMode = "auto" | "on" | "off";
+
+export interface LocalProviderConfig {
+  backend?: LocalBackend;
+  baseUrl?: string;
+  model?: string;
+  /** Supports "{env:ASTRA_LOCAL_API_KEY}" or literal value in memory. */
+  apiKey?: string;
+  timeoutMs?: number;
+  contextWindow?: number;
+  thinking?: ThinkingMode;
+  structuredOutputs?: boolean;
+  toolProfile?: ToolProfile;
+  extraBody?: Record<string, unknown>;
+}
+
+export interface ProviderProfileConfig {
+  provider: ProviderType;
+  backend?: LocalBackend;
+  baseUrl?: string;
+  model?: string;
+  apiKey?: string;
+  timeoutMs?: number;
+  contextWindow?: number;
+  thinking?: ThinkingMode;
+  structuredOutputs?: boolean;
+  toolProfile?: ToolProfile;
+  extraBody?: Record<string, unknown>;
+}
 
 export interface ProviderOptions {
   /** API key. May be a `{env:VAR}` or `{file:path}` reference. */
@@ -153,11 +203,18 @@ export interface RetryConfig {
 export interface AstraConfig {
   /** URL of the config JSON schema for editor autocomplete. */
   $schema?: string;
-  /** Default model in `provider/model` form. */
+  /** Name of the active named profile under `profiles`. */
+  activeProfile?: string;
+  /** Default model (in `provider/model` form for cloud, or bare name for local). */
   model?: string;
   /** Cheap model for titles/summaries; falls back to `model`. */
   small_model?: string;
-  provider?: Record<string, ProviderConfig>;
+  /** Local OpenAI-compatible provider settings. */
+  local?: LocalProviderConfig;
+  /** Named provider/model presets switchable via `astra profile use <name>`. */
+  profiles?: Record<string, ProviderProfileConfig>;
+  /** Active provider route ("openrouter", "sandbox", "ollama", etc.) or provider map. */
+  provider?: ProviderType | Record<string, ProviderConfig>;
   permission?: PermissionConfig;
   agent?: Record<string, AgentConfig>;
   command?: Record<string, CommandConfig>;

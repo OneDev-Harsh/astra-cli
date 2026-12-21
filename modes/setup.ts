@@ -3,15 +3,16 @@ import { intro, outro, text, confirm, isCancel, select, autocomplete } from "@cl
 import {
   getEnv,
   saveConfig,
-} from "../ai/config-loader";
-import {
-  enableSandboxMode,
-  disableSandboxMode,
-  isSandboxEnabled,
   activateSandbox,
+  disableSandboxMode,
+  isLocalProvider,
+  isSandboxEnabled,
+  resolveProviderConfigSafe,
   SANDBOX_MODEL,
 } from "../ai";
 import { withSpinner } from "../tui/spinner";
+import { runLocalSetupFlow } from "./local-setup.ts";
+import { applySandboxSetupState, applyStandardSetupState } from "./setup-state.ts";
 
 // ── OpenRouter Model Interface ────────────────────────────────────────────
 interface OpenRouterModel {
@@ -21,45 +22,163 @@ interface OpenRouterModel {
   pricing?: { prompt: string; completion: string };
 }
 
+function formatCurrentSetupBanner(): string {
+  const resolved = resolveProviderConfigSafe();
+  if (!resolved) {
+    return isSandboxEnabled()
+      ? `Sandbox (${SANDBOX_MODEL})`
+      : "Not configured";
+  }
+
+  if (isLocalProvider(resolved.provider)) {
+    const profileLabel = resolved.profileName ? ` · profile: ${resolved.profileName}` : "";
+    const modelLabel = resolved.modelId || "(no model set)";
+    return `Local (${resolved.backend ?? resolved.provider} · ${modelLabel}${profileLabel})`;
+  }
+
+  if (resolved.provider === "sandbox") {
+    return `Sandbox (${resolved.modelId || SANDBOX_MODEL})`;
+  }
+
+  const keySet = Boolean(getEnv("OPENROUTER_API_KEY"));
+  if (keySet || resolved.modelId) {
+    return `OpenRouter (${resolved.modelId || "no default model"})`;
+  }
+
+  return "Not configured";
+}
+
+// ── Optional Shared Prompts (Firecrawl + Skills) ──────────────────────────
+
+async function promptOptionalExtras(opts: { showHeader?: boolean } = {}): Promise<boolean> {
+  const currentFirecrawl = getEnv("FIRECRAWL_API_KEY") ?? "";
+  const currentSkillsDirs = getEnv("SKILLS_DIRS") ?? "";
+
+  if (opts.showHeader) {
+    console.log();
+  }
+
+  const setFirecrawl = await confirm({
+    message: "Set Firecrawl API key? (optional — enables Firecrawl web search & crawl)",
+    initialValue: false,
+  });
+  if (isCancel(setFirecrawl)) {
+    outro(chalk.dim("Setup cancelled."));
+    return false;
+  }
+
+  let firecrawlKey = "";
+  if (setFirecrawl) {
+    const val = await text({
+      message: "Firecrawl API key",
+      placeholder: "fc-...",
+      initialValue: currentFirecrawl,
+      validate: (_v) => undefined,
+    });
+    if (isCancel(val)) {
+      outro(chalk.dim("Setup cancelled."));
+      return false;
+    }
+    firecrawlKey = (val ?? "").trim();
+  }
+
+  const setSkills = await confirm({
+    message: "Set custom skills directories? (optional)",
+    initialValue: false,
+  });
+  if (isCancel(setSkills)) {
+    outro(chalk.dim("Setup cancelled."));
+    return false;
+  }
+
+  let skillsDirs = "";
+  if (setSkills) {
+    const val = await text({
+      message: "Skills directories (semicolon-separated)",
+      placeholder: "/path/to/skills;/another/dir",
+      initialValue: currentSkillsDirs,
+      validate: (_v) => undefined,
+    });
+    if (isCancel(val)) {
+      outro(chalk.dim("Setup cancelled."));
+      return false;
+    }
+    skillsDirs = (val ?? "").trim();
+  }
+
+  const entries: Record<string, string> = {};
+  if (firecrawlKey) entries.FIRECRAWL_API_KEY = firecrawlKey;
+  if (skillsDirs) entries.SKILLS_DIRS = skillsDirs;
+  if (Object.keys(entries).length > 0) {
+    saveConfig(entries);
+  }
+
+  return true;
+}
+
 // ── Main Setup Flow ───────────────────────────────────────────────────────
 
 export async function runSetup(): Promise<void> {
   intro(chalk.bold("astra setup"));
 
-  const currentSandbox = isSandboxEnabled();
+  const currentSummary = formatCurrentSetupBanner();
 
   console.log(
     chalk.dim(
-      `Config: ~/.astra/.env\n` +
-        `Sandbox mode: ${currentSandbox ? chalk.green("active") : chalk.dim("inactive")}\n`
-    )
+      `Current: ${chalk.white(currentSummary)}\n` +
+        `Config:  ~/.astra/.env & ~/.astra/astra.json\n`,
+    ),
   );
 
-  // ── Mode Selection ──────────────────────────────────────────────
+  // ── Top-Level Provider Selection ────────────────────────────────
   const modeChoice = await select({
-    message: "Select configuration mode:",
+    message: "Choose your AI provider:",
     options: [
       {
+        value: "local",
+        label: "Local LLM",
+        hint: "Run free & private via Ollama, Unsloth, llama.cpp, LM Studio, or custom URL",
+      },
+      {
         value: "standard",
-        label: "Standard Mode",
-        hint: currentSandbox ? "switch from sandbox" : "API key in config file",
+        label: "Standard Mode (OpenRouter)",
+        hint: "Cloud frontier models with your OpenRouter API key",
       },
       {
         value: "sandbox",
         label: "Sandbox Mode",
-        hint: currentSandbox ? "currently active" : "one-click secure setup",
+        hint: `Free hosted sandbox (${SANDBOX_MODEL})`,
       },
       {
         value: "keep",
-        label: "Keep Current Settings",
-        hint: "don't change anything",
+        label: "Keep Current Provider",
+        hint: "Skip to Firecrawl & Skills settings",
       },
     ],
   });
   if (isCancel(modeChoice)) return outro(chalk.dim("Setup cancelled."));
 
   if (modeChoice === "keep") {
-    outro(chalk.dim("No changes made."));
+    const ok = await promptOptionalExtras();
+    if (!ok) return;
+    outro(chalk.dim("Provider settings preserved. Optional settings updated."));
+    return;
+  }
+
+  if (modeChoice === "local") {
+    const saved = await runLocalSetupFlow({ standalone: false });
+    if (!saved) {
+      outro(chalk.dim("Setup cancelled. Previous configuration preserved."));
+      return;
+    }
+    const ok = await promptOptionalExtras();
+    if (!ok) return;
+    outro(
+      chalk.green(
+        `\n✔ Local LLM configuration saved!\n` +
+          `    Run ` + chalk.cyan(`astra wakeup`) + chalk.green(` or `) + chalk.cyan(`astra local status`) + `\n`,
+      ),
+    );
     return;
   }
 
@@ -68,11 +187,6 @@ export async function runSetup(): Promise<void> {
     return;
   }
 
-  // Standard mode — disable sandbox if it was enabled
-  if (currentSandbox) {
-    await disableSandboxMode();
-    console.log(chalk.dim("  Sandbox mode disabled. Credentials purged from secure storage."));
-  }
   await runStandardSetup();
 }
 
@@ -167,54 +281,10 @@ async function runSandboxSetup(): Promise<void> {
   }
 
   console.log(chalk.dim(`  ${activationResult.message}`));
+  applySandboxSetupState();
 
-  // ── Optional: Firecrawl ─────────────────────────────────────────
-  const currentFirecrawl = getEnv("FIRECRAWL_API_KEY") ?? "";
-  const setFirecrawl = await confirm({
-    message: "Set Firecrawl API key? (optional — enables web search & crawl)",
-    initialValue: false,
-  });
-  if (isCancel(setFirecrawl)) return outro(chalk.dim("Setup cancelled."));
-
-  let firecrawlKey = currentFirecrawl;
-  if (setFirecrawl) {
-    const val = await text({
-      message: "Firecrawl API key",
-      placeholder: "fc-...",
-      initialValue: currentFirecrawl,
-      validate: (_v) => undefined,
-    });
-    if (isCancel(val)) return outro(chalk.dim("Setup cancelled."));
-    firecrawlKey = (val ?? "").trim();
-  }
-
-  // ── Optional: Skills Directories ────────────────────────────────
-  const currentSkillsDirs = getEnv("SKILLS_DIRS") ?? "";
-  const setSkills = await confirm({
-    message: "Set custom skills directories? (optional)",
-    initialValue: false,
-  });
-  if (isCancel(setSkills)) return outro(chalk.dim("Setup cancelled."));
-
-  let skillsDirs = currentSkillsDirs;
-  if (setSkills) {
-    const val = await text({
-      message: "Skills directories (semicolon-separated)",
-      placeholder: "/path/to/skills;/another/dir",
-      initialValue: currentSkillsDirs,
-      validate: (_v) => undefined,
-    });
-    if (isCancel(val)) return outro(chalk.dim("Setup cancelled."));
-    skillsDirs = (val ?? "").trim();
-  }
-
-  // ── Save optional entries ───────────────────────────────────────
-  const entries: Record<string, string> = {};
-  if (firecrawlKey) entries.FIRECRAWL_API_KEY = firecrawlKey;
-  if (skillsDirs) entries.SKILLS_DIRS = skillsDirs;
-  if (Object.keys(entries).length > 0) {
-    saveConfig(entries);
-  }
+  const extrasOk = await promptOptionalExtras({ showHeader: true });
+  if (!extrasOk) return;
 
   // ── Done ────────────────────────────────────────────────────────
   outro(
@@ -234,9 +304,8 @@ async function runSandboxSetup(): Promise<void> {
 
 async function runStandardSetup(): Promise<void> {
   const currentKey = getEnv("OPENROUTER_API_KEY") ?? "";
-  const currentModel = getEnv("OPENROUTER_DEFAULT_MODEL") ?? "";
-  const currentFirecrawl = getEnv("FIRECRAWL_API_KEY") ?? "";
-  const currentSkillsDirs = getEnv("SKILLS_DIRS") ?? "";
+  const existingModelEnv = getEnv("OPENROUTER_DEFAULT_MODEL") ?? "";
+  const currentModel = existingModelEnv;
 
   // ── OpenRouter API Key ──────────────────────────────────────────
   const setKey = await confirm({
@@ -277,7 +346,9 @@ async function runStandardSetup(): Promise<void> {
           failMessage: "Using manual entry.",
         },
         async () => {
-          const response = await fetch("https://openrouter.ai/api/v1/models");
+          const response = await fetch("https://openrouter.ai/api/v1/models", {
+            signal: AbortSignal.timeout(5000),
+          });
           if (!response.ok) throw new Error("Failed");
           const json = (await response.json()) as { data: OpenRouterModel[] };
           return json.data
@@ -302,90 +373,54 @@ async function runStandardSetup(): Promise<void> {
     } catch { /* fallback to manual */ }
 
     if (modelOptions.length > 0) {
-      const { isCancel: isCancel2 } = await import("@clack/prompts");
       const selected = await autocomplete({
         message: "Select a model (type to search/filter):",
         options: [...modelOptions, { value: "custom", label: "Custom Entry...", hint: "manual" }],
         placeholder: "Type to search models...",
       });
-      if (isCancel2(selected)) return outro(chalk.dim("Setup cancelled."));
+      if (isCancel(selected)) return outro(chalk.dim("Setup cancelled."));
 
       if (selected === "custom") {
-        const { text: text2, isCancel: isCancel3 } = await import("@clack/prompts");
-        const custom = await text2({
+        const custom = await text({
           message: "Enter model ID",
           placeholder: "provider/model-name",
           initialValue: currentModel,
           validate: (v) => ((v ?? "").trim() ? undefined : "Required"),
         });
-        if (isCancel3(custom)) return outro(chalk.dim("Setup cancelled."));
-        finalModelId = (custom as string).trim();
+        if (isCancel(custom)) return outro(chalk.dim("Setup cancelled."));
+        finalModelId = custom.trim();
       } else {
         finalModelId = selected as string;
       }
     } else {
-      const { text: text3, isCancel: isCancel4 } = await import("@clack/prompts");
-      const manual = await text3({
+      const manual = await text({
         message: "Enter OpenRouter Model ID",
         placeholder: "anthropic/claude-3.5-sonnet",
         initialValue: currentModel || "anthropic/claude-3.5-sonnet",
         validate: (v) => ((v ?? "").trim() ? undefined : "Required"),
       });
-      if (isCancel4(manual)) return outro(chalk.dim("Setup cancelled."));
-      finalModelId = (manual as string).trim();
+      if (isCancel(manual)) return outro(chalk.dim("Setup cancelled."));
+      finalModelId = manual.trim();
     }
   }
 
-  // ── Firecrawl (optional) ────────────────────────────────────────
-  const setFirecrawl = await confirm({
-    message: "Set Firecrawl API key? (optional)",
-    initialValue: false,
-  });
-  if (isCancel(setFirecrawl)) return outro(chalk.dim("Setup cancelled."));
-
-  let firecrawlKey = currentFirecrawl;
-  if (setFirecrawl) {
-    const val = await text({
-      message: "Firecrawl API key",
-      placeholder: "fc-...",
-      initialValue: currentFirecrawl,
-      validate: (_v) => undefined,
-    });
-    if (isCancel(val)) return outro(chalk.dim("Setup cancelled."));
-    firecrawlKey = (val ?? "").trim();
+  // Disable sandbox credentials cleanly once user commits to Standard Mode
+  if (isSandboxEnabled()) {
+    await disableSandboxMode();
+    console.log(chalk.dim("  Sandbox mode disabled. Credentials purged from secure storage."));
   }
 
-  // ── Skills Directories (optional) ───────────────────────────────
-  const setSkills = await confirm({
-    message: "Set custom skills directories? (optional)",
-    initialValue: false,
+  applyStandardSetupState({
+    apiKey: apiKey || undefined,
+    model: finalModelId || undefined,
   });
-  if (isCancel(setSkills)) return outro(chalk.dim("Setup cancelled."));
 
-  let skillsDirs = currentSkillsDirs;
-  if (setSkills) {
-    const val = await text({
-      message: "Skills directories (semicolon-separated)",
-      placeholder: "/path/to/skills;/another/path",
-      initialValue: currentSkillsDirs,
-      validate: (_v) => undefined,
-    });
-    if (isCancel(val)) return outro(chalk.dim("Setup cancelled."));
-    skillsDirs = (val ?? "").trim();
-  }
-
-  // ── Save ────────────────────────────────────────────────────────
-  const entries: Record<string, string> = {};
-  if (apiKey) entries.OPENROUTER_API_KEY = apiKey;
-  if (finalModelId) entries.OPENROUTER_DEFAULT_MODEL = finalModelId;
-  if (firecrawlKey) entries.FIRECRAWL_API_KEY = firecrawlKey;
-  if (skillsDirs) entries.SKILLS_DIRS = skillsDirs;
-
-  saveConfig(entries);
+  const extrasOk = await promptOptionalExtras();
+  if (!extrasOk) return;
 
   outro(
     chalk.green(
-      `\n✔ Configuration saved to ~/.astra/.env\n` +
+      `\n✔ Configuration saved to ~/.astra/.env & ~/.astra/astra.json\n` +
         `    Run "astra wakeup" to get started.\n`
     )
   );

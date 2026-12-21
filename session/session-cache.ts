@@ -118,7 +118,12 @@ class SessionStoreCache {
     if (this.cache.flushTimer) { clearTimeout(this.cache.flushTimer); this.cache.flushTimer = null; }
     this.writeIndex(this.cache.index); this.cache.dirty = false; this.cache.lastFlush = Date.now(); this._flushes++;
   }
-  private scheduleFlush(): void { if (!this.cache) return; if (this.cache.flushTimer) clearTimeout(this.cache.flushTimer); this.cache.flushTimer = setTimeout(() => this.flushSync(), this.flushDebounceMs); }
+  private scheduleFlush(): void {
+    if (!this.cache) return;
+    if (this.cache.flushTimer) clearTimeout(this.cache.flushTimer);
+    this.cache.flushTimer = setTimeout(() => this.flushSync(), this.flushDebounceMs);
+    this.cache.flushTimer.unref?.();
+  }
   private writeIndex(index: SessionStoreIndex): void {
     const dir = path.dirname(this.indexFile); if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
     const tmp = `${this.indexFile}.tmp_${process.pid}_${Date.now()}`; fs.writeFileSync(tmp, JSON.stringify(index, null, 2), "utf8"); fs.renameSync(tmp, this.indexFile);
@@ -131,7 +136,12 @@ class SessionStoreCache {
   }
   updateEntry(id: string, patch: Partial<SessionEntry>): SessionEntry | undefined {
     const index = this.getIndex(); const entry = index.sessions.find((s) => s.id === id);
-    if (!entry) return undefined; Object.assign(entry, patch); this.entryCache.set(id, entry); this.dirtyEntries.add(id); this.markDirty(); return entry;
+    if (!entry) return undefined;
+    Object.assign(entry, patch);
+    if (patch.updatedAt) {
+      index.sessions.sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
+    }
+    this.entryCache.set(id, entry); this.dirtyEntries.add(id); this.markDirty(); return entry;
   }
   addEntry(entry: SessionEntry): void { const index = this.getIndex(); index.sessions.unshift(entry); this.entryCache.set(entry.id, entry); this.dirtyEntries.add(entry.id); this.markDirty(); }
   removeEntry(id: string): boolean {
@@ -193,8 +203,26 @@ function _scoreEntry(entry: SessionEntry, q: string, tokens: string[]): number {
 }
 
 let _instance: SessionStoreCache | null = null;
+let _exitFlushRegistered = false;
+
+function ensureExitFlushHook(): void {
+  if (_exitFlushRegistered) return;
+  _exitFlushRegistered = true;
+  process.on("exit", () => {
+    try {
+      _instance?.flushSync();
+    } catch {
+      // Ignore shutdown flush errors
+    }
+  });
+}
+
 export function getSessionStoreCache(indexFile: string, options?: CacheOptions): SessionStoreCache {
-  if (!_instance) _instance = new SessionStoreCache(indexFile, options); return _instance;
+  if (!_instance) {
+    _instance = new SessionStoreCache(indexFile, options);
+    ensureExitFlushHook();
+  }
+  return _instance;
 }
 /** Enhanced cache — LRU eviction, statistics, search scoring, pruning. */
 export function resetSessionStoreCache(): void { if (_instance) { _instance.flushSync(); _instance = null; } }

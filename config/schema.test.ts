@@ -53,6 +53,57 @@ describe("validateConfig", () => {
     } as unknown as AstraConfig);
     expect(issues.some((i) => i.includes('"primary"'))).toBe(true);
   });
+
+  test("accepts local provider and profiles configs (example schema)", () => {
+    const example: AstraConfig = {
+      activeProfile: "local-ollama",
+      profiles: {
+        "local-ollama": {
+          provider: "ollama",
+          baseUrl: "http://127.0.0.1:11434/v1",
+          model: "qwen3.5:9b",
+          timeoutMs: 120000,
+          thinking: "auto",
+          toolProfile: "auto",
+        },
+      },
+    };
+    expect(validateConfig(example)).toEqual([]);
+
+    const bareLocalModel: AstraConfig = {
+      provider: "llama-cpp",
+      model: "qwen3.5-9b",
+      local: {
+        backend: "llama-cpp",
+        baseUrl: "http://127.0.0.1:9931/v1",
+        apiKey: "{env:ASTRA_LOCAL_API_KEY}",
+        contextWindow: 65536,
+        thinking: "off",
+        structuredOutputs: true,
+        toolProfile: "full",
+      },
+    };
+    expect(validateConfig(bareLocalModel)).toEqual([]);
+  });
+
+  test("flags invalid provider, thinking, toolProfile, and timeoutMs", () => {
+    const issues = validateConfig({
+      provider: "bad-provider",
+      local: {
+        thinking: "sometimes",
+        toolProfile: "extreme",
+        timeoutMs: -5,
+      },
+      profiles: {
+        broken: { provider: "unknown" },
+      },
+    } as unknown as AstraConfig);
+    expect(issues.some((i) => i.includes('"provider"'))).toBe(true);
+    expect(issues.some((i) => i.includes("local.thinking"))).toBe(true);
+    expect(issues.some((i) => i.includes("local.toolProfile"))).toBe(true);
+    expect(issues.some((i) => i.includes("local.timeoutMs"))).toBe(true);
+    expect(issues.some((i) => i.includes("profiles.broken.provider"))).toBe(true);
+  });
 });
 
 describe("getSchemaJson", () => {

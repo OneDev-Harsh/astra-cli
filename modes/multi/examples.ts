@@ -33,7 +33,7 @@ export async function exampleCodeReviewWorkflow(): Promise<void> {
     .withExpectedOutput("Security audit report with fixes applied")
     .build();
 
-  const validation = new WorkflowBuilder(workflow.id, workflow.goal).validate();
+  const validation = WorkflowBuilder.validateWorkflow(workflow);
   if (!validation.isValid) {
     console.log(chalk.red("❌ Validation failed:"));
     validation.errors.forEach((e) => console.log(chalk.red(`  • ${e}`)));

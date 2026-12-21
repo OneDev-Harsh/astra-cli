@@ -4,7 +4,7 @@ import {
   stepCountIs,
 } from "ai";
 import z from "zod";
-import { getAgentModel } from "../../ai";
+import { getAgentModel, resolveProviderConfigSafe, wrapModelForStructuredOutput } from "../../ai";
 import { ActionTracker } from "../agent/action-tracker";
 import { ToolExecutor } from "../agent/tool-executor";
 import { createAgentTools } from "../agent/agent-tools";
@@ -12,7 +12,8 @@ import { defaultAgentConfig } from "../agent/types";
 import type { Plan, PlanStep } from "./types";
 import { createWebTools } from "./web-tools";
 import { withSpinner } from "../../tui/spinner";
-import { getEnv } from "../../ai/config-loader";
+import { ProjectContextLoader } from "../../session/project-context";
+import { buildCompactContextSummary, filterToolsForProfile } from "../stream-helpers.ts";
 
 const planSchema = z.object({
   researchSummary: z.string().optional(),
@@ -30,65 +31,66 @@ const planSchema = z.object({
 });
 
 /**
- * Read-only subset of agent tools for the planner.
- * Strips all mutation, shell, staging, and executor web tools
- * (web is provided by createWebTools when FIRECRAWL_API_KEY is set).
+ * Strictly read-only subset of agent tools for the planner.
  */
 function createPlannerTools(executor: ToolExecutor) {
   const all = createAgentTools(executor);
-  const {
-    create_file: _cf,
-    modify_file: _mf,
-    delete_file: _df,
-    create_folder: _cfo,
-    replace_in_file: _rif,
-    append_to_file: _atf,
-    insert_at_line: _ial,
-    run_command: _rc,
-    run_background_command: _rbc,
-    execute_shell: _es,
-    discard_changes: _dc,
-    show_pending_changes: _spc,
-    run_tests: _rt,
-    run_test_file: _rtf,
-    lint_project: _lp,
-    format_project: _fp,
-    create_plan: _cp,
-    get_plan: _gp,
-    // strip executor's curl-based web tools — superseded by createWebTools (Firecrawl)
-    web_search: _ws,
-    fetch_url: _fu,
-    ...readOnly
-  } = all;
-  return readOnly;
+  return {
+    read_file: all.read_file,
+    read_multiple_files: all.read_multiple_files,
+    list_files: all.list_files,
+    search_files: all.search_files,
+    analyze_codebase: all.analyze_codebase,
+    grep: all.grep,
+    git_status: all.git_status,
+    git_diff: all.git_diff,
+    git_log: all.git_log,
+    read_package_json: all.read_package_json,
+    detect_framework: all.detect_framework,
+    list_skills: all.list_skills,
+    read_skill: all.read_skill,
+  };
 }
 
 const PLAN_INSTRUCTIONS = (
   codebase: string,
-  hasWeb: boolean,
+  projectContext: string | null,
 ): string => [
+  ...(projectContext ? [ProjectContextLoader.injectContextBlock(projectContext)] : []),
   "You are Astra, an AI-native development CLI companion tool built to help the user navigate, analyze, and build within their workspace codebase. If the user asks who you are, what your name is, or what model you are running on, you must always identify yourself exclusively as Astra. Do not mention your underlying model architecture or provider.",
   "You are a Plan-Mode planner. You DO NOT modify files.",
   `Workspace: ${codebase}`,
   "Use read-only tools for codebase/skills research.",
-  hasWeb
-    ? "Web tools are available (web_search/web_crawl/fetch_url). Use only when needed."
-    : "Web tools are unavailable.",
+  "Web tools are available (web_search/web_crawl/fetch_url). Use only when needed.",
   "Output must match the provided JSON schema.",
   "Keep it short: 1-20 steps.",
 ].join("\n");
 
-export async function generatePlan(goal: string) {
+export async function generatePlan(goal: string): Promise<Plan> {
   const config = defaultAgentConfig();
+  config.tools.allowShellExecution = false;
+  config.tools.allowFileModification = false;
+  config.tools.allowFileCreation = false;
+  config.tools.allowFolderCreation = false;
+
   const tracker = new ActionTracker();
   const executor = new ToolExecutor(tracker, config);
+  const projectContext = ProjectContextLoader.findAndReadContext(config.codebasePath);
 
-  const hasWeb = !!getEnv("FIRECRAWL_API_KEY");
-
-  const tools = {
+  const resolvedConfig = resolveProviderConfigSafe();
+  const rawTools = {
     ...createPlannerTools(executor),
-    ...(hasWeb ? createWebTools(tracker) : {}),
+    ...createWebTools(tracker),
   };
+  const tools = filterToolsForProfile(rawTools, resolvedConfig);
+  const scopedProjectContext = buildCompactContextSummary(
+    projectContext ? ProjectContextLoader.injectContextBlock(projectContext) : null,
+    resolvedConfig,
+  );
+  const systemPrompt = [
+    ...(scopedProjectContext ? [scopedProjectContext] : []),
+    PLAN_INSTRUCTIONS(config.codebasePath, null),
+  ].join("\n");
 
   const result = await withSpinner(
     {
@@ -96,15 +98,18 @@ export async function generatePlan(goal: string) {
       doneMessage: "plan ready",
       failMessage: "planning failed",
     },
-    async () =>
-      generateText({
-        model: await getAgentModel(),
+    async () => {
+      const rawModel = await getAgentModel();
+      const model = wrapModelForStructuredOutput(rawModel, resolvedConfig ?? undefined);
+      return generateText({
+        model,
         tools,
         stopWhen: stepCountIs(30),
-        system: PLAN_INSTRUCTIONS(config.codebasePath, hasWeb),
+        system: systemPrompt,
         prompt: `User goal: \n${goal}`,
         output: Output.object({ schema: planSchema }),
-      }),
+      });
+    },
   );
 
   const validated = planSchema.parse(result.output);

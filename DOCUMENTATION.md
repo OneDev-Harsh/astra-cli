@@ -1,6 +1,6 @@
 # Astra CLI — Complete Technical Documentation
 
-> **Version:** 0.1.7
+> **Version:** 0.2.0
 > **Runtime:** Bun (>=1.0.0)
 > **License:** MIT
 > **Package name:** `astrabot`
@@ -40,7 +40,7 @@
 
 Astra CLI (package name: `astrabot`) is an **AI-native development companion** that brings **agentic coding capabilities** to your terminal. It gives a Large Language Model (LLM) **full programmatic access** to your filesystem, shell, and the web — all gated behind a **carefully designed approval system** that keeps the human developer in control at all times.
 
-Built on [Bun](https://bun.sh), powered by [OpenRouter](https://openrouter.ai), and leveraging the [Vercel AI SDK](https://sdk.vercel.ai)'s `ToolLoopAgent` for autonomous, multi-step tool-driven workflows.
+Built on [Bun](https://bun.sh), supporting **Local OpenAI-compatible runtimes** (Ollama, Unsloth Studio/CLI, llama.cpp, LM Studio, vLLM), **[OpenRouter](https://openrouter.ai)**, and **Sandbox Mode**, and leveraging the [Vercel AI SDK](https://sdk.vercel.ai)'s `ToolLoopAgent` for autonomous, multi-step tool-driven workflows.
 
 | Mode | Purpose | Mutations? |
 |------|---------|------------|
@@ -57,29 +57,30 @@ A standalone **arcade** with 6 mini-games (HTML canvas) is also included.
 ## 2. Feature Overview
 
 - **Five interaction modes** — Auto, Agent, Ask, Plan, and Multi-Agent
-- **60+ agent tools** — filesystem, shell, git, browser automation (Playwright), Model Context Protocol (MCP), web research, and project intelligence
-- **Browser Automation via Playwright** — Headless/headful browser control using Playwright with 23 tools (navigating, clicking, typing, page snapshots, screenshots, evaluation)
-- **Model Context Protocol (MCP) Support** — Dynamic load and configuration of stdio MCP servers and tools directly in the agent session
+- **65+ built-in tools** — 39 core/dev/UI/web/MCP tools, 26 Playwright browser automation tools, 3 session tools, `web_crawl`, plus dynamically registered MCP server tools
+- **Browser Automation via Playwright** — Singleton Chromium controller with 26 tools (navigation, history, clicking, typing, form filling, key presses, waiting, scrolling, viewport sizing, page snapshots, HTML extraction, workspace-confined screenshots, tab lifecycle, and JS evaluation)
+- **Model Context Protocol (MCP) Support** — Async `@ai-sdk/mcp` v2 client connecting stdio MCP servers merged from `~/.astra/mcp.json` and `.astra/mcp-config.json`, with 60s tool timeout protection and fast-fail on missing binaries
+- **Layered JSON/JSONC Config (`config/`)** — Five-tier merged configuration (`astra.json` / `astra.jsonc`) with `{env:VAR}` and `{file:path}` substitution, schema validation, and one-time legacy `.env` migration
 - **Workspace-level Context (`ASTRA.md`)** — Automatic parsing and injection of `ASTRA.md` workspace guidelines into agent system prompts
-- **Streaming output** — all modes use `agent.stream()` with real-time chunk display and live token telemetry (↑input / ↓output counters, tok/s velocity)
+- **Streaming output** — Agent, Ask, and Plan modes stream via `agent.stream()` with ANSI-safe terminal updates, nested spinner pausing, and live token telemetry (↑input / ↓output counters, tok/s velocity)
 - **Full filesystem access** — read, create, modify, and delete files and directories through an AI agent, all via an in-memory staging overlay
-- **Shell execution** — queue arbitrary shell commands for agent-driven workflows (sync and background)
+- **Shell execution** — sync (`run_command`), detached background (`run_background_command`), and queued post-approval execution (`execute_shell`), gated by `allowShellExecution`
 - **Git integration** — `git status`, `git diff`, and `git log` tools for repository awareness
-- **Project-aware tooling** — run tests, linting, formatting, and framework detection by reading `package.json`
-- **Web research** — built-in web search (via Firecrawl or DuckDuckGo fallback), URL crawling, and HTTP fetching
+- **Project-aware tooling & UI** — run tests, linting, formatting, framework detection (`package.json`), design system queries (`query_global_design_system`), and shadcn component installs (`fetch_premium_ui_component`)
+- **Web research** — built-in web search (Firecrawl or DuckDuckGo fallback), URL crawling (Firecrawl or `fetch` fallback), and HTTP fetching
 - **Staging-first mutations** — no file is ever written or deleted without explicit user approval
 - **Per-file diff review** — granular approval flow with unified diffs
-- **Skill system** — discover and load `SKILL.md` files from built-in, Cursor, Claude, and custom skill directories
-- **Configurable safety** — exclude patterns (`node_modules`, `.git`, `dist`, `build`, `.next`, `*.log`, `.env*`), file size limits (default 1 MB), per-tool permission toggles per agent role
-- **Session management** — persisted to disk with context summaries, auto-resume on interruption, in-memory cache layer
+- **Skill system** — discover and load `SKILL.md` files from workspace `.skills/`, built-in `.skills/`, `SKILLS_DIRS`, Cursor, and Claude directories
+- **Configurable safety** — exclude patterns (`node_modules`, `.git`, `dist`, `build`, `.next`, `*.log`, `.env*` while allowing `.env.example`), file size limits (default 1 MB), per-tool permission toggles per agent role
+- **Session management** — persisted to disk with fast local summaries, synchronous exit flush, auto-resume on interruption, and debounced cache layer
 - **Session tools** — `session_status`, `session_search`, and `session_resume_context` built-in tools
 - **Rich terminal UI** — interactive prompts via `@clack/prompts`, markdown rendering via `marked` + `marked-terminal`, figlet ASCII banner, animated spinners, colored logging
 - **Multi-model support** — per-agent model override in Multi-Agent mode
 - **Retry on failure** — configurable retry logic for AI provider calls and multi-agent step failures
-- **Sandbox mode** — optional secure execution environment with OS keychain credential storage and HMAC-signed communication
+- **Sandbox mode** — optional secure execution environment (`openrouter/free`) with OS keychain credential storage, HMAC-signed communication, and graceful fallback to `OPENROUTER_API_KEY`
 - **Cross-platform installers** — automated setup scripts for Linux/macOS and Windows
-- **Centralised error logging** — rotating log file at `~/.astra/logs/astra.log` with ring buffer for post-mortem debugging
-- **Persistent action history** — all approved actions logged to `~/.astra/history/actions.jsonl` with session ID, workspace path, and timestamps; queryable across sessions via `ActionHistoryManager`
+- **Centralised error logging** — rotating log file at `<configDir>/logs/astra.log` with ring buffer for post-mortem debugging
+- **Persistent action history** — all approved actions logged to `<configDir>/history/actions.jsonl` with session ID, workspace path, and timestamps; queryable across sessions via `ActionHistoryManager`
 
 ---
 
@@ -90,7 +91,7 @@ A standalone **arcade** with 6 mini-games (HTML canvas) is also included.
 | Requirement | Version | Purpose |
 |-------------|---------|---------|
 | [Bun](https://bun.sh) | >= 1.0.0 | Runtime and package manager |
-| [OpenRouter](https://openrouter.ai) API key | — | LLM provider access (required) |
+| LLM Provider | — | Local LLM (`astra local`), [OpenRouter](https://openrouter.ai) API key, or `astra sandbox` |
 | [Firecrawl](https://www.firecrawl.dev/) API key | — | Web search and crawling (optional) |
 
 ### Installation Options
@@ -128,31 +129,69 @@ bun run index.ts setup
 
 ## 4. Environment Variables & Configuration
 
-Astra is configured entirely through environment variables, loaded from `~/.astra/.env`.
+Astra uses **two complementary configuration mechanisms**:
+1. **Environment variables** loaded from `~/.astra/.env` (`ai/config-loader.ts`) for secrets (API keys) and legacy settings.
+2. **Layered JSON/JSONC config** (`config/`) validated against `config/astra.schema.json`.
 
-### Required Variables
+### Layered JSON/JSONC Configuration (`astra.json` / `astra.jsonc`)
+
+`config/loader.ts` deep-merges sources in ascending order of precedence (later wins per scalar key; arrays replace earlier values):
+
+1. Built-in defaults (`DEFAULT_CONFIG`)
+2. Global config (`<configDir>/astra.json`, where `<configDir>` defaults to `~/.astra`)
+3. Custom file (`$ASTRA_CONFIG`)
+4. Project config (`astra.json` or `astra.jsonc`, searched upward to the nearest `.git` directory)
+5. Inline config (`$ASTRA_CONFIG_CONTENT` JSON/JSONC text)
+
+`config/variables.ts` resolves `{env:VAR}` and `{file:path}` (relative to the declaring config file, with `~` expansion). `updateGlobalConfig(mutator)` performs atomic write-temp + rename updates on `<configDir>/astra.json` while preserving unexpanded `{env:...}` placeholders and existing settings (`skillsDirs`, `retry`, `profiles`). `migrateLegacyEnv()` imports non-secret settings into global `astra.json` while keeping API keys in `.env`.
+
+### Provider Registry & Strict 5-Tier Precedence (`ai/providers/`)
+
+All model instantiation routes through `ai/providers/registry.ts` (`getModelFromRegistry` / `getAgentModel`), supporting OpenRouter, Sandbox, Ollama, Unsloth Studio/CLI, llama.cpp (`llama-server`), LM Studio, vLLM, and any OpenAI-compatible endpoint:
+
+1. Per-run CLI flags (`--profile`, `--provider`, `--model`, `--base-url`, `--no-think`, `--tool-profile`)
+2. External environment variables (`ASTRA_PROFILE`, `ASTRA_PROVIDER`, `ASTRA_MODEL`, `ASTRA_LOCAL_BASE_URL`, `ASTRA_LOCAL_MODEL`, `ASTRA_LOCAL_API_KEY`, `ASTRA_TOOL_PROFILE`, `OPENROUTER_DEFAULT_MODEL`, `ASTRA_SANDBOX_ENABLED`)
+3. Merged layered `astra.json` / `astra.jsonc` (`activeProfile`, `provider`, `local`, `profiles`)
+4. Legacy `<configDir>/.env`
+5. Built-in `DEFAULT_CONFIG`
+
+`astra.json` `local` & `profiles.<name>` options include: `backend`, `baseUrl` (auto-normalized via `normalizeOpenAIBaseUrl()` to a single `/v1`), `model`, `apiKey` (`"{env:ASTRA_LOCAL_API_KEY}"`), `timeoutMs` (default `120000`), `contextWindow`, `thinking` (`"auto" | "on" | "off"`), `structuredOutputs` (default `false`), `toolProfile` (`"auto" | "full" | "core"`, resolving to `"core"` for local models unless `contextWindow >= 32768` or `"full"` is chosen), and `extraBody`.
+
+### Required Variables (Standard Mode)
 
 | Variable | Description |
 |----------|-------------|
 | `OPENROUTER_API_KEY` | OpenRouter API key for LLM access |
-| `OPENROUTER_DEFAULT_MODEL` | Model identifier (e.g., `anthropic/claude-3.5-sonnet`) |
+| `OPENROUTER_DEFAULT_MODEL` | Model identifier (falls back to `config.model`, then `SANDBOX_MODEL`) |
 
 ### Optional Variables
 
 | Variable | Description |
 |----------|-------------|
-| `FIRECRAWL_API_KEY` | Enables `web_search`, `web_crawl`, and `fetch_url` tools via Firecrawl SDK (otherwise falls back to DuckDuckGo) |
+| `ASTRA_PROFILE` | Activate a named profile from `astra.json` |
+| `ASTRA_PROVIDER` | Override provider (`openrouter`, `sandbox`, `ollama`, `unsloth`, `llama-cpp`, `lmstudio`, `vllm`, `openai-compatible`) |
+| `ASTRA_MODEL` | Override model ID for the active provider |
+| `ASTRA_LOCAL_BASE_URL` | Override local OpenAI-compatible endpoint URL |
+| `ASTRA_LOCAL_MODEL` | Override local model identifier |
+| `ASTRA_LOCAL_API_KEY` | Optional Bearer token referenced via `"{env:ASTRA_LOCAL_API_KEY}"` in `astra.json` |
+| `ASTRA_TOOL_PROFILE` | Override tool profile (`auto`, `full`, or `core`) |
+| `FIRECRAWL_API_KEY` | Enables `web_search` and `web_crawl` via Firecrawl SDK (otherwise falls back to DuckDuckGo search and direct `fetch()`) |
 | `SKILLS_DIRS` | Semicolon-separated paths to additional custom skill directories |
+| `ASTRA_CONFIG_DIR` | Overrides the global config root directory (`~/.astra`) for config, logs, history, and MCP config |
+| `ASTRA_CONFIG` | Path to a custom `astra.json` / `astra.jsonc` overlay |
+| `ASTRA_CONFIG_CONTENT` | Inline JSON/JSONC configuration payload |
 
 ### Sandbox Variables
 
 | Variable | Description |
 |----------|-------------|
-| `ASTRA_SANDBOX_ENABLED` | Set to `true` when sandbox mode is active (managed by `astra sandbox`) |
+| `ASTRA_SANDBOX_ENABLED` | Set to `true` when sandbox mode is active (managed by `astra sandbox` / `astra setup`) |
 
-> **Note:** In sandbox mode, the API key is stored in the OS keychain (or encrypted file), **not** in `~/.astra/.env`. Only the boolean flag `ASTRA_SANDBOX_ENABLED=true` is stored in the config file.
+> **Note:** In sandbox mode, the API key is stored in the OS keychain (or encrypted file), **not** in `~/.astra/.env`. Only the boolean flag `ASTRA_SANDBOX_ENABLED=true` is stored in the config file. If sandbox tokens are missing but `OPENROUTER_API_KEY` is present, `getAgentModel()` logs a warning once and falls back to the standard OpenRouter configuration.
 
 ### Retry Configuration Variables
+
+`getRetryConfig()` and `getMultiRetryConfig()` apply explicit `astra.json` `retry` overrides first, then `ASTRA_*` env vars, then `DEFAULT_CONFIG`:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
@@ -167,20 +206,25 @@ Astra is configured entirely through environment variables, loaded from `~/.astr
 
 | Path | Purpose |
 |------|---------|
-| `~/.astra/.env` | Environment variables (API keys, model, optional settings) |
+| `~/.astra/.env` | Environment variables (API keys, model, sandbox flag, legacy settings) |
+| `<configDir>/astra.json` | Global JSON/JSONC configuration |
+| `./astra.json` / `./astra.jsonc` | Project-level JSON/JSONC configuration |
+| `<configDir>/mcp.json` | Global stdio MCP server config |
+| `.astra/mcp-config.json` | Project-level stdio MCP server overrides |
 | `~/.astra/sessions/index.json` | Session store (persisted conversation history) |
 | `~/.astra/sessions/<session-id>.json` | Individual session action logs |
 | `~/.astra/.secure/sandbox.enc` | Encrypted sandbox credentials (if OS keychain unavailable) |
-| `~/.astra/logs/astra.log` | Rotating error log file (5 MiB max, 3 backups) |
-| `~/.astra/history/actions.jsonl` | Persistent action history log (JSONL, all approved actions across sessions) |
+| `<configDir>/logs/astra.log` | Rotating error log file (5 MiB max, 3 backups) |
+| `<configDir>/history/actions.jsonl` | Persistent action history log (JSONL, all approved actions across sessions) |
 
 ### Setup Wizard (`astra setup`)
 
-1. Prompts for OpenRouter API key
-2. Fetches available models from OpenRouter with search and pricing
-3. Optionally prompts for Firecrawl API key
-4. Optionally prompts for custom skills directories
-5. Saves all values to `~/.astra/.env`, merging with existing values
+1. Displays currently active provider/model/profile at startup
+2. Presents four provider options: **Local LLM**, **Standard Mode (OpenRouter)**, **Sandbox Mode**, or **Keep Current Provider**
+3. **Local LLM** (`modes/local-setup.ts`): scans localhost ports (`11434`, `8888`, `8000`, `9931`, `8080`, `1234`) in parallel (`discoverLocalServers(800)`), prompts for Bearer token only on `401` / custom auth (`ASTRA_LOCAL_API_KEY` in `~/.astra/.env`), lists discovered models (plus manual fallback), offers smart defaults (`thinking: "auto"`, `120s` timeout, smart `toolProfile`) or custom options, tests live TTFT (`testLocalConnection()`), and writes `<configDir>/astra.json` non-destructively via `applyLocalSetupState()`
+4. **Standard Mode (OpenRouter)**: prompts for key + model via OpenRouter API, disables sandbox cleanly, updates `<configDir>/.env` and `astra.json` via `applyStandardSetupState()` without deleting saved local profiles
+5. **Sandbox Mode**: connects to remote sandbox server and updates `<configDir>/astra.json` via `applySandboxSetupState()` without deleting saved local profiles
+6. All paths finish cleanly with shared optional Firecrawl & Skills directory prompts
 
 ### TypeScript Configuration (`tsconfig.json`)
 
@@ -198,31 +242,50 @@ Astra is configured entirely through environment variables, loaded from `~/.astr
 
 Astra uses **Commander** (`commander@^15.0.0`) for CLI argument parsing.
 
-### `astra` (Default Action — Auto-Router)
+### `astra` (Default Action & Options)
 
 ```
-astra [prompt...]
+astra [-a | --auto] [-m <mode> | --mode <mode>] [--profile <name>] [--provider <provider>] [--model <model>] [--base-url <url>] [--no-think] [--tool-profile <profile>] [prompt...]
 ```
 
-- **With prompt:** `astra "fix the bug"` → joins words, passes to `runAutoMode()`, skips interactive goal prompt.
-- **Without prompt:** `astra` → falls back to `runWakeup()`.
+- **With prompt:** `astra "fix the bug"` → joins words and invokes **`runAgentMode()`** directly.
+- **`-a, --auto`:** routes the prompt via `runAutoMode()` intent detection (`astra --auto "explain how this works"`).
+- **`-m, --mode <mode>`:** explicitly invokes `agent`, `ask`, `plan`, `multi`, or `auto`.
+- **Provider override flags (`--profile`, `--provider`, `--model`, `--base-url`, `--no-think`, `--tool-profile`):** applied via `program.hook("preAction")` through `setRuntimeModelOverrides()`.
+- **Without prompt or flags:** `astra` → falls back to `runWakeup()`.
+
+### Direct Mode Subcommands
+
+- `astra auto [prompt...]` — Auto Mode intent router (`modes/auto.ts` fast-path regex + LLM classifier)
+- `astra agent [prompt...]` — Agent Mode
+- `astra ask [prompt...]` — Ask Mode (read-only Q&A)
+- `astra plan [prompt...]` — Plan Mode (plan & selective execution)
+- `astra multi [prompt...]` — Multi-Agent Mode
+
+### Local LLM & Profile Subcommands
+
+- `astra local` / `astra local setup` — Standalone streamlined local LLM setup wizard (`modes/local-setup.ts`)
+- `astra local status` (alias: `astra doctor`) — Inspects active provider config, scans local runtimes, and runs live connection/TTFT checks
+- `astra local models` — Lists models reported by active or discovered local server(s)
+- `astra profile list` — Displays active provider/profile and all saved entries in `<configDir>/astra.json`
+- `astra profile use <name>` — Switches active profile (also supports `"openrouter"` and `"sandbox"`)
+- `astra profile remove <name>` — Removes a saved profile cleanly
 
 ### `astra wakeup`
 
-Displays the ASCII art banner and presents a top-level mode selection:
+Displays the animated ASCII banner (including active provider + model summary) and presents a top-level mode selection:
 - **CLI** → enters the CLI mode loop (Auto / Agent / Plan / Ask / Multi-Agent)
-- **Telegram** → placeholder (not yet implemented)
 - **Exit** → quits
 
 Checks for resumable (interrupted) sessions before the mode menu.
 
 ### `astra setup`
 
-Interactive configuration wizard for API keys and settings.
+Interactive configuration wizard for Local LLM, Standard OpenRouter, or Sandbox mode, API keys, and settings.
 
 ### `astra sandbox`
 
-Activates sandbox mode. Connects to the sandbox server (`https://astra-server-oh6s.onrender.com`), performs health check, bootstraps with the server, and stores credentials in OS keychain.
+Activates sandbox mode (`openrouter/free`). Connects to the sandbox server (`https://astra-server-oh6s.onrender.com`), performs health check, bootstraps with the server, and stores credentials in OS keychain or AES-256-GCM encrypted file.
 
 ### `astra play`
 
@@ -240,11 +303,10 @@ Interactive danger-zone command that completely purges all stored configurations
 
 **File:** `tui/wakeup.ts`
 
-1. Spinner renders the ASCII banner using `figlet` with the **"ANSI Shadow"** font (falls back to **"Standard"**)
-2. Banner printed in gold (`#ffd000`) with version and tagline
-3. **Session resume check:** `getResumableSession(cwd)` checks for `status === "interrupted"` sessions. On resume, session ID is stored in `globalThis.__ASTRA_RESUME_SESSION__` and `runCliMode()` is called directly.
-4. Mode selection via `@clack/prompts` `select()`: **CLI**, **Telegram**, **Exit**
-5. Default action without subcommand: if `[prompt...]` is provided, runs `runAutoMode()` directly; otherwise falls back to `runWakeup()`.
+1. Animated breathing banner renders ASCII art using `figlet` (`ANSI Shadow`, fallback `Standard`) alongside a twinkling star field, version (`package.json`), working directory, and active environment details
+2. **Session resume check:** `getResumableSession(cwd)` checks for `status === "interrupted"` sessions (skippable via `__ASTRA_SKIP_AUTO_RESUME__`). On resume, session ID is stored in `globalThis.__ASTRA_RESUME_SESSION__` and `runCliMode()` is called directly.
+3. Mode selection via `@clack/prompts` `select()`: **CLI** and **Exit** (Telegram remains commented out)
+4. Default action without subcommand: if `[prompt...]` is provided without `--auto`/`--mode`, runs `runAgentMode()` directly; otherwise falls back to `runWakeup()`.
 
 ### 6.2 CLI Mode Loop
 
@@ -265,16 +327,15 @@ Infinite `while(true)` loop with `@clack/prompts` `select()`:
 
 #### Flow
 
-1. **Goal input** — "What would you like the agent to do for you?"
+1. **Goal input & model preload** — starts `getAgentModel()` asynchronously while prompting "What would you like the agent to do for you?"; awaits preload inside `try/catch` (setting `process.exitCode = 1` on error instead of throwing an uncaught exception)
 2. **Initialization** — `defaultAgentConfig()` with codebase path, 1 MB file size limit, exclude patterns, all tool permissions enabled
-3. **File creation approval hook** — `approveCreatedFile` callback runs single-file approval flow immediately when the agent creates a file
-4. **Session begin** — `beginSession()` with workspace path, mode "agent", and goal; loads context summary if resuming
-5. **Agent construction** — `ToolLoopAgent` with model from `getAgentModel()`, `stopWhen: stepCountIs(50)`, workspace instructions, all agent tools + session tools
-6. **Agent execution** — wrapped in `withSpinner()`, uses `agent.stream()`, `onStepFinish` logs each tool call in green; on error, `promptToRetryAiCall()` offers retry
-7. **Final response** — rendered as markdown in terminal
-8. **Approval flow** — `runApprovalFlow(tracker)` presents staged changes
-9. **Apply changes** — `executor.applyApprovedFromTracker()` replays approved actions
-10. **Session end** — `endSession()` extracts touched files, generates LLM summary
+3. **File creation, mutation & UI component hooks** — `approveCreatedFile`, `approveMutation`, and `approveComponentInstall` callbacks approve & apply staged operations cleanly
+4. **Session begin** — `beginSession()` records the goal and transcript user message; loads context summary and hydrates overlay history if resuming
+5. **Agent construction & local scoping** — `ToolLoopAgent` with model from `getAgentModel(sessionEntry.id)`, `stopWhen: stepCountIs(50)`, workspace/`ASTRA.md` instructions (plus `BROWSER_AUTOMATION_INSTRUCTION` whenever browser tools are attached). In `"full"` mode, registers all 39 agent tools + 3 session tools + 3 web tools + 60s timeout-wrapped MCP tools + 26 browser tools. In `"core"` local mode (`resolvedToolProfile === "core"`), `filterToolsForProfile()` narrows the schema to 14 essential coding tools + connected MCP tools, bounds tool outputs (`4,500`–`10,000` chars), caps `ASTRA.md`/resumed session context (`buildCompactContextSummary()`), and enables 10 essential Playwright browser tools (or UI tools) automatically on demand via `isBrowserAutomationRequest()`.
+6. **Agent execution** — wrapped in `withSpinner()`, uses `agent.stream()` via shared `streamAgentResponse()` (suppressing default AI SDK stderr error dumps via `onError: () => {}`, streaming `<think>` reasoning chunks unless `--no-think`, logging `tool-error` parts, and warning clearly on `finishReason === "length"`); `onStepFinish` logs each tool call and warns on repeated identical calls; on error, `promptToRetryAiCall()` displays full `LocalProviderError` hints cleanly.
+7. **Approval flow** — `runApprovalFlow(tracker)` presents pending staged changes
+8. **Apply changes** — `executor.applyApprovedFromTracker()` replays approved actions and appends to global history
+9. **Session end & cleanup (`try/finally`)** — `endSession()` writes a fast local summary, and `finally` guarantees `BrowserService.getInstance().shutdown()`, `McpProxyManager.getInstance().shutdown()`, and `flushSessionStore()` execute cleanly so the CLI exits promptly.
 
 ### 6.4 Ask Mode
 
@@ -282,33 +343,32 @@ Infinite `while(true)` loop with `@clack/prompts` `select()`:
 
 Read-only Q&A interface.
 
-1. **Question input** — "What would you like to ask?"
+1. **Question input & model preload** — "What would you like to ask?" (model preload errors caught cleanly with `process.exitCode = 1`)
 2. **Read-only config** — all mutation permissions disabled (`allowShellExecution`, `allowFileModification`, `allowFileCreation`, `allowFolderCreation`)
-3. **Tool set** — `createReadOnlyTools()` strips all mutation tools; keeps read-only tools + web tools + session tools
-4. **Agent execution** — `ToolLoopAgent` with `stopWhen: stepCountIs(25)`, spinner "Thinking...", tool calls logged in cyan
-5. **Display answer** — rendered as markdown
-6. **Optional save** — user can save Q&A as `.md` file with `## Question` / `## Answer` headings; file creation temporarily enabled for this one file
+3. **Tool set** — `createReadOnlyTools()` picks an explicit allowlist of 13 read-only tools from `createAgentTools()` (`read_file`, `read_multiple_files`, `list_files`, `search_files`, `analyze_codebase`, `grep`, `git_status`, `git_diff`, `git_log`, `read_package_json`, `detect_framework`, `list_skills`, `read_skill`) + `createWebTools()` + `createSessionTools()`
+4. **Agent execution** — `ToolLoopAgent` with `stopWhen: stepCountIs(25)`, spinner "Thinking...", tool calls logged in cyan, streamed live without duplicating the final text afterward
+5. **Optional save & cleanup** — user can save Q&A as `.md` file with `## Question` / `## Answer` headings; file creation is temporarily enabled for that one file and approved cleanly, followed by `endSession()` + `flushSessionStore()` in `finally`.
 
 ### 6.5 Plan Mode
 
 **File:** `modes/plan/orchestrator.ts`
 
-1. **Goal input** — "What is your goal?"
-2. **Plan generation** — `generatePlan(goal)` uses `Output.object()` with schema expecting `researchSummary` and `steps[]` (1–20 steps with `title`, `description`, `hints?`, `complexity?`)
-3. **Display plan** — numbered steps with color-coded complexity (low=green, medium=yellow, high=red)
-4. **Step selection** — `@clack/prompts` `multiselect()`, all pre-selected
-5. **Execution** — each selected step runs as independent `ToolLoopAgent` (50 steps max) with full agent tool set
-6. **Approval & apply** — single `runApprovalFlow()` for all changes across all steps
+1. **Goal input & model preload** — "What is your goal?" (model preload errors caught cleanly)
+2. **Plan generation** — `generatePlan(goal)` uses `Output.object()` with schema expecting `researchSummary` and `steps[]` (1–20 steps with `title`, `description`, `hints?`, `complexity?`), plus `ProjectContextLoader` (`ASTRA.md`) context
+3. **Display plan & select steps** — `printPlan()` renders numbered steps with color-coded complexity (low=green, medium=yellow, high=red); `selectSteps()` lets user pick steps (`@clack/prompts` `multiselect()`)
+4. **Execution** — each selected step runs as an independent `ToolLoopAgent` (50 steps max) with full agent, web, session, MCP, and browser tools (or scoped via `filterToolsForProfile()`, `buildCompactContextSummary()`, and on-demand `isBrowserAutomationRequest()` in `"core"` local mode); `planner.ts` wraps local models without native `structuredOutputs` using `wrapModelForStructuredOutput()` (`cleanLocalJsonOutput` transform)
+5. **Approval, apply & cleanup (`try/finally`)** — single `runApprovalFlow()` for pending changes across steps, `endSession()`, plus `BrowserService.getInstance().shutdown()`, `McpProxyManager.getInstance().shutdown()`, and `flushSessionStore()` in `finally`.
+
+> **Note (`modes/auto.ts` & Ollama):** Action-oriented browser automation requests route straight to `agent` mode even if phrased as a question ending in `?`, keeping conceptual `"what is / how does"` queries in read-only `Ask` mode. For local Ollama on 8GB VRAM GPUs (`/v1/chat/completions` ignores per-request `num_ctx`), set `OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8_0`, and `OLLAMA_CONTEXT_LENGTH=16384` (or `8192`).
 
 ### 6.6 Multi-Agent Mode
 
 **File:** `modes/multi/orchestrator.ts`
 
-1. **Workflow design** — LLM analyzes goal and selects a pre-built template or designs a custom agent team
-2. **Validation** — 10+ validation checks
-3. **Execution** — `MultiAgentOrchestrator.execute()` dispatches by strategy
-4. **Results display** — status, duration, pool stats, per-agent results
-5. **Approval flow** — per-agent review groups with diff viewing
+1. **Workflow design** — LLM analyzes goal and selects one of 6 pre-built templates or designs a custom JSON agent topology (with hardened JSON parsing and validation)
+2. **Validation** — 10+ structural checks while preserving strategy configuration
+3. **Execution** — `MultiAgentOrchestrator.execute()` dispatches by strategy (`sequential`, `parallel` via `Promise.allSettled`, `hierarchical`, `collaborative`, `dag` with failure propagation), registering session lifecycle + spinner-safe logging
+4. **Results display & cleanup (`try/finally`)** — status, numeric `duration`, pool stats, per-agent results, per-agent approval flow (`runMultiAgentApprovalFlow()`), `endMultiSession()`, and clean shutdown of `McpProxyManager` + `flushSessionStore()`.
 
 ---
 
@@ -317,62 +377,81 @@ Read-only Q&A interface.
 ### Architecture
 
 1. **`ToolExecutor`** (`modes/agent/tool-executor.ts`) — Core execution engine. Mutations staged in memory overlay.
-2. **`createAgentTools()`** (`modes/agent/agent-tools.ts`) — Wraps `ToolExecutor` methods as Vercel AI SDK `tool()` with Zod schemas.
-3. **`createWebTools()`** (`modes/plan/web-tools.ts`) — Firecrawl-based web tools.
-4. **`createSessionTools()`** (`session/session-tools.ts`) — Session management tools injected into every agent.
-5. **`createNativeBrowserTools()`** (`modes/agent/browser-tools.ts`) — Playwright browser automation tools.
-6. **`McpProxyManager`** (`modes/mcp/manager.ts`) — Stdio-based Model Context Protocol (MCP) server manager.
+2. **`createAgentTools()`** (`modes/agent/agent-tools.ts`) — Wraps `ToolExecutor`, UI, and MCP helpers as 39 Vercel AI SDK `tool()` entries with Zod schemas.
+3. **`createWebTools()`** (`modes/plan/web-tools.ts`) — Firecrawl web tools with DuckDuckGo search and direct `fetch()` crawl fallbacks.
+4. **`createSessionTools()`** (`session/session-tools.ts`) — 3 session management tools injected into every agent.
+5. **`createNativeBrowserTools()`** (`modes/agent/browser-tools.ts`) — 26 Playwright browser automation tools.
+6. **`McpProxyManager`** (`modes/mcp/manager.ts`) — Async `@ai-sdk/mcp` v2 stdio MCP client and server proxy manager.
 
 ### Complete Tool List
 
 | Tool Name | Description | Mutates? |
 |-----------|-------------|:--------:|
-| `read_file` | Read a text file | ❌ |
+| `read_file` | Read a text file (overlay-aware) | ❌ |
 | `create_file` | Stage creation of a new file | ✅ |
 | `modify_file` | Stage a full-file replacement | ✅ |
 | `delete_file` | Stage deletion of a file | ✅ |
 | `create_folder` | Stage creation of a directory tree | ✅ |
 | `list_files` | List files and directories | ❌ |
-| `search_files` | Find files matching a glob pattern | ❌ |
+| `search_files` | Find files matching a glob pattern (with optional content filter) | ❌ |
 | `analyze_codebase` | Summarize structure | ❌ |
-| `read_multiple_files` | Read multiple files in one call | ❌ |
+| `read_multiple_files` | Read multiple files in one call (overlay-aware) | ❌ |
 | `grep` | Text search across files | ❌ |
-| `replace_in_file` | Replace text inside a file | ✅ |
+| `replace_in_file` | Replace text inside a file (supports `replaceAll`) | ✅ |
 | `append_to_file` | Append content to end of a file | ✅ |
 | `insert_at_line` | Insert content at a specific line | ✅ |
-| `run_command` | Run a shell command synchronously | ❌ |
+| `run_command` | Run a shell command synchronously (respects `allowShellExecution`) | ❌ |
 | `run_background_command` | Start a detached background process | ❌ |
-| `git_status` | `git status --short` | ❌ |
-| `git_diff` | `git diff` (optionally staged) | ❌ |
-| `git_log` | `git log --oneline` | ❌ |
+| `execute_shell` | Queue a shell command for post-approval | ✅ |
 | `run_tests` | Auto-detect and run test suite | ❌ |
 | `run_test_file` | Run a specific test file | ❌ |
 | `lint_project` | Auto-detect and run linting | ❌ |
 | `format_project` | Auto-detect and run formatting | ❌ |
-| `detect_framework` | Detect framework from `package.json` | ❌ |
+| `git_status` | `git status --short` | ❌ |
+| `git_diff` | `git diff` (optionally staged) | ❌ |
+| `git_log` | `git log --oneline` | ❌ |
 | `read_package_json` | Read and summarize `package.json` | ❌ |
-| `web_search` | Search the web | ❌ |
+| `detect_framework` | Detect framework from `package.json` | ❌ |
+| `query_global_design_system` | Query UI/UX design palettes, typography, charts, landing & style datasets | ❌ |
+| `fetch_premium_ui_component` | Stage & install official `shadcn/ui` components | ✅ |
+| `web_search` | Search the web (Firecrawl or DuckDuckGo fallback) | ❌ |
 | `fetch_url` | HTTP GET, returns response body | ❌ |
-| `web_crawl` | Scrape a URL into markdown | ❌ |
+| `web_crawl` | Scrape a URL into markdown (Firecrawl or direct `fetch` fallback) | ❌ |
 | `create_plan` | Create an in-memory plan object | ❌ |
 | `get_plan` | Retrieve the current plan as JSON | ❌ |
 | `show_pending_changes` | Return pending mutations | ❌ |
 | `discard_changes` | Clear the staging overlay | ❌ |
-| `execute_shell` | Queue a shell command for post-approval | ✅ |
 | `list_skills` | List `SKILL.md` files | ❌ |
 | `read_skill` | Read a specific `SKILL.md` file | ❌ |
 | `session_status` | Show recent sessions | ❌ |
 | `session_search` | Search previous sessions | ❌ |
 | `session_resume_context` | Get full context of a previous session | ❌ |
 | `browser_navigate` | Navigate browser to a URL (supports http/https/file) | ❌ |
+| `browser_go_back` | Navigate back in tab history | ❌ |
+| `browser_go_forward` | Navigate forward in tab history | ❌ |
+| `browser_reload` | Reload the active page | ❌ |
+| `browser_snapshot` | Capture accessibility/page text snapshot, title, and URL | ❌ |
+| `browser_get_text` | Get text content of the page or a specific element | ❌ |
+| `browser_get_html` | Retrieve raw HTML of the page or selector | ❌ |
 | `browser_click` | Click on page element matching a selector | ❌ |
 | `browser_type` | Enter text into form input fields | ❌ |
-| `browser_take_screenshot` | Capture current page screenshot to file | ❌ |
-| `browser_snapshot` | Scrape page HTML, text content, title, and URL | ❌ |
-| `browser_get_text` | Get text content of specific element | ❌ |
-| `browser_new_tab` / `browser_switch_tab` | Manage and switch between active browser tabs | ❌ |
-| `browser_list_tabs` / `browser_set_viewport` | List open tabs or change browser viewport resolution | ❌ |
+| `browser_press_key` | Dispatch keyboard key or combination (`Enter`, `Control+a`) | ❌ |
+| `browser_hover` | Hover mouse over a target selector | ❌ |
+| `browser_select` | Select option value/label in `<select>` dropdown | ❌ |
+| `browser_checkbox` | Check or uncheck checkboxes and radios | ❌ |
+| `browser_fill_form` | Batch-fill multiple form fields by selector | ❌ |
+| `browser_wait` | Wait for a fixed duration (ms) | ❌ |
+| `browser_wait_for_element` | Wait for a selector to appear/change visibility | ❌ |
+| `browser_wait_for_url` | Wait until URL matches pattern | ❌ |
+| `browser_scroll` | Scroll vertically by pixel offset | ❌ |
+| `browser_scroll_to_element` | Scroll a target selector into view | ❌ |
+| `browser_take_screenshot` | Capture screenshot safely inside workspace root | ❌ |
 | `browser_evaluate` | Run custom JavaScript inside the browser context | ❌ |
+| `browser_new_tab` | Open a new browser tab (with optional URL) | ❌ |
+| `browser_switch_tab` | Switch focus to a tab index | ❌ |
+| `browser_list_tabs` | List open browser tabs | ❌ |
+| `browser_set_viewport` | Set browser viewport width and height | ❌ |
+| `browser_close` | Shut down the Playwright browser session | ❌ |
 | `list_mcp_servers` | List configured stdio MCP servers and connection status | ❌ |
 | `add_mcp_server` | Add and configure a new stdio-based MCP server | ❌ |
 | `remove_mcp_server` | Disconnect and remove a configured MCP server | ❌ |
@@ -388,30 +467,29 @@ private deleted = new Set<string>()          // staged deletions
 private appliedActionIds = new Set<string>() // already-applied action IDs
 ```
 
-- `createFile()`: removes from `deleted`, adds to `overlay`
-- `modifyFile()`: adds to `overlay` (reads `before` from overlay or disk)
+- `createFile()`: rejects duplicates already staged in `overlay`; removes from `deleted`, adds to `overlay`
+- `modifyFile()`: adds to `overlay` (reads `before` from overlay or disk); `replaceInFile()` rejects empty search strings and supports `replaceAll`
 - `deleteFile()`: removes from `overlay`, adds to `deleted`
-- `getEffectiveText()`: checks `deleted` → `overlay` → disk, in that order
-- `discardStagedPath()`: removes from both `overlay` and `deleted`
+- `getEffectiveText()` (`readFile` / `readMultipleFiles`): checks `deleted` → `overlay` → disk, in that order
+- `discardStagedPath()`: resets pending actions for that path and rebuilds remaining staged `overlay`/`deleted` state cleanly
+- Exclude safety: blocks `node_modules`, `.git`, `dist`, `build`, `.next`, `*.log`, and `.env*` while explicitly allowing `.env.example`
 
 ### Browser Automation (Playwright)
 
-Astra integrates Playwright for full programmatic browser control, enabling agents to navigate pages, click buttons, submit forms, take screenshots, and scrape content. This is managed by the `BrowserService` class (`modes/agent/browser-service.ts`) which maintains a singleton Chromium browser instance.
+Astra integrates Playwright for full programmatic browser control across **26 tools**, managed by the `BrowserService` singleton (`modes/agent/browser-service.ts`) with clean page/tab lifecycle recovery and `shutdown()` cleanup on exit.
 
-The browser automation tools are defined in `modes/agent/browser-tools.ts`:
-- **`browser_navigate`**: Navigates the current tab to a specified URL (supports http, https, and file protocols).
-- **`browser_click`**: Clicks on a page element identified by a CSS, text, XPath, or ARIA selector.
-- **`browser_type`**: Enters text into form input fields.
-- **`browser_take_screenshot`**: Captures a PNG/JPEG screenshot of the current viewport or specific element.
-- **`browser_snapshot`**: Extracts the page text content, HTML source, current title, and URL.
-- **`browser_evaluate`**: Evaluates custom JavaScript in the context of the page, returning serializable results.
-- **`browser_new_tab` / `browser_switch_tab` / `browser_list_tabs`**: Manages tab lifecycle, supporting multi-tab workflows.
+Key safety & helper utilities in `modes/agent/browser-tools.ts`:
+- **`normalizeUrl()`**: Normalizes bare hostnames (`localhost:3000` -> `http://...`, external domains -> `https://...`) while allowing `http://`, `https://`, and `file://`.
+- **`resolveBrowserFilePath()`**: Confines screenshot file paths strictly within the workspace root.
+- **`parseSelector()`**: Supports CSS, `role=...[name=...]`, `text=...`, `aria=...` (with quote escaping), and `xpath=...` selectors.
+- **`validateKey()`**: Validates named Playwright keys, punctuation, single characters, and combinations (`Control+a`, `Shift+Tab`).
+- **`browser_evaluate`**: Evaluates JavaScript in the page context, retrying parenthesized object-literal syntax only when initial evaluation throws a `SyntaxError`.
 
 ### Model Context Protocol (MCP)
 
-Astra supports the Model Context Protocol (MCP), allowing standard stdio-based MCP servers to dynamically expose their tools to Astra's agent environment.
+Astra integrates `@ai-sdk/mcp` v2 so stdio-based MCP servers dynamically expose their tools to Astra's agent environment with a 60-second execution timeout wrapper.
 
-MCP client configurations are handled by the `McpProxyManager` class (`modes/mcp/manager.ts`). It loads server configs from the global file at `~/.astra/mcp.json` or workspace-local `.astra/mcp-config.json` configuration file, which lists the executable name, arguments, and environment variables for each server.
+`McpProxyManager` (`modes/mcp/manager.ts`) merges global servers from `<configDir>/mcp.json` (default `~/.astra/mcp.json`) with project overrides from `.astra/mcp-config.json` at runtime, unrefs its background health-check timer, fast-fails non-retryable spawn errors (`ENOENT`/`EACCES`), and closes cleanly on shutdown without leaving open timers.
 
 **Client Tools:**
 - **`list_mcp_servers`**: Lists all active and configured MCP servers, showing connection health and metrics.
@@ -559,10 +637,10 @@ interface SessionEntry {
 ### Session Lifecycle
 
 1. **Begin** — creates entry with `status: "active"`; loads prior context if resuming
-2. **Active** — agent performs work, actions accumulate
-3. **End** — collects touched files, counts actions, generates LLM summary, sets `status: "completed"`
+2. **Active** — agent performs work, actions & transcript turns accumulate
+3. **End** — collects touched files, counts actions, generates a fast local summary synchronously, sets `status: "completed"`, syncs history, and calls `flushSessionStore()` on mode exit so control returns immediately
 4. **Interrupt** — sets `status: "interrupted"`, all state preserved
-5. **Resume** — on wakeup, interrupted sessions offered for resumption
+5. **Resume** — on wakeup, interrupted sessions offered for resumption (bypassable via `__ASTRA_SKIP_AUTO_RESUME__`)
 
 ### Session Tools
 
@@ -581,8 +659,8 @@ interface SessionEntry {
 | Role | Permissions | Max Steps | Tools |
 |------|------------|:---------:|:-----:|
 | `researcher` | Read-only | 30 | 16 |
-| `implementer` | Full read/write/execute | 50 | 26 |
-| `reviewer` | Read + execute (no write) | 25 | 15 |
+| `implementer` | Full read/write/execute | 50 | 24 |
+| `reviewer` | Read + execute (no write) | 25 | 14 |
 | `coordinator` | Read-only + planning | 20 | 8 |
 | `custom` | Configurable | 30 | Variable |
 
@@ -591,10 +669,10 @@ interface SessionEntry {
 | Strategy | Behavior |
 |----------|----------|
 | **Sequential** | Agents run one after another; each sees previous outputs |
-| **Parallel** | Agents run in batches of `maxConcurrentAgents` (default 3) via `Promise.all()` |
+| **Parallel** | Agents run in batches of `maxConcurrentAgents` (default 3) via `Promise.allSettled()` with per-agent timeouts |
 | **Hierarchical** | Coordinator runs first, then specialists with coordinator's plan |
 | **Collaborative** | Round-robin turns; output broadcast via `MessageBroker` |
-| **DAG** | Agents run when dependencies satisfied; cycle detection and deadlock handling |
+| **DAG** | Agents run when dependencies satisfied; cycle detection, failure propagation, and `"fail-at-end"` handling |
 
 ### Message Broker (`message-broker.ts`)
 
@@ -648,7 +726,8 @@ new WorkflowBuilder(id, goal)
 - **NO secrets in config files** — API keys never touch `~/.astra/.env`
 - **OS keychain storage** — macOS Keychain, Windows Credential Vault, Linux Secret Service
 - **HMAC-signed requests** — SHA-256 HMAC with timestamps
-- **Fixed model** — `openrouter/owl-alpha`
+- **Default model** — `openrouter/free` (`SANDBOX_MODEL`)
+- **Graceful fallback (`ai/ai.config.ts`)** — if sandbox mode is enabled without stored credentials while `OPENROUTER_API_KEY` is configured, Astra warns once and falls back cleanly to standard OpenRouter configuration
 - **Remote server** — `https://astra-server-oh6s.onrender.com`
 - **Key caching** — 5-minute TTL
 - **Key validation** — sanitizes and validates `sk-or-v1-*` format
@@ -683,10 +762,11 @@ Skills are `SKILL.md` files providing structured guidance to the AI agent.
 
 ### Skill Directories (in order)
 
-1. **Built-in:** `.skills/`
-2. **Cursor:** `~/.cursor/skills-cursor/`
-3. **Claude:** `~/.claude/skills/`
-4. **Custom:** `SKILLS_DIRS` env var (semicolon-separated)
+1. **Workspace:** `.skills/`
+2. **Built-in package:** `.skills/` bundled with Astra
+3. **Custom:** `SKILLS_DIRS` env var (semicolon-separated)
+4. **Cursor:** `~/.cursor/skills-cursor/`
+5. **Claude:** `~/.claude/skills/`
 
 ### Built-in Skills
 
@@ -717,9 +797,9 @@ Instructions for the agent...
 
 **File:** `core/logger.ts`
 
-Centralised error logging with rotating file output.
+Centralised error logging with rotating file output (resolved dynamically from `getConfigDir()` so `ASTRA_CONFIG_DIR` overrides apply).
 
-- **Location:** `~/.astra/logs/astra.log`
+- **Location:** `<configDir>/logs/astra.log` (default `~/.astra/logs/astra.log`)
 - **Max size:** 5 MiB per file
 - **Backups:** 3 rotating backups
 - **Format:** One JSON object per line (`timestamp`, `level`, `source`, `message`, `stack`, `context`)
@@ -744,8 +824,16 @@ astrabot/
 ├── package.json                    # Package config
 ├── tsconfig.json                   # TS config: ESNext, strict, Bun types
 ├── bun.lock                        # Bun lockfile
-├── .gitignore                      # Standard ignores + private/
+├── ASTRA.md                        # Workspace context conventions loaded by agents
+├── PLAN.md                         # Multi-phase architectural roadmap
+├── CHANGELOG.md                    # Release changelog
+├── DOCUMENTATION.md                # Full technical documentation
+├── README.md                       # Project README
+├── .gitignore                      # Standard ignores
 ├── .npmignore                      # Excludes tests, .github, private from npm
+│
+├── .astra/
+│   └── mcp-config.json             # Default workspace MCP server config
 │
 ├── bin/astra                       # Binary entry point (#!/usr/bin/env bun)
 │
@@ -754,14 +842,34 @@ astrabot/
 │   ├── install.sh                  # Linux/macOS
 │   └── install.bat                 # Windows
 │
+├── config/                         # Layered JSON/JSONC configuration
+│   ├── index.ts                    # Public API exports
+│   ├── types.ts                    # AstraConfig types & DEFAULT_CONFIG
+│   ├── loader.ts                   # Precedence merging & legacy migration
+│   ├── variables.ts                # {env:VAR} and {file:path} substitution
+│   ├── schema.ts                   # Config validation & schema URL
+│   ├── astra.schema.json           # JSON Schema for editor autocomplete
+│   └── *.test.ts                   # loader/schema/variables tests
+│
 ├── ai/                             # AI provider configuration
 │   ├── index.ts                    # Public API re-exports
-│   ├── ai.config.ts                # OpenRouter provider setup
-│   ├── config-loader.ts            # ~/.astra/.env management
+│   ├── ai.config.ts                # OpenRouter setup & sandbox fallback
+│   ├── config-loader.ts            # ~/.astra/.env management & retry precedence
 │   ├── auto-retry.ts               # AI call retry wrapper
 │   ├── retry-prompt.ts             # Manual retry prompt
 │   ├── sandbox-config.ts           # Sandbox activation & HMAC signing
-│   └── secure-storage.ts           # Encrypted credential storage
+│   ├── secure-storage.ts           # Encrypted credential storage
+│   ├── *.test.ts                   # ai.config & config-loader tests
+│   └── providers/                  # Scalable AI SDK v6 provider registry
+│       ├── index.ts                # Barrel exports
+│       ├── types.ts                # ProviderAdapter, LocalProviderError, types
+│       ├── presets.ts              # Local runtime presets & URL normalizer
+│       ├── local-openai.ts         # @ai-sdk/openai-compatible adapter + middleware
+│       ├── local-discovery.ts      # Parallel localhost probing & TTFT check
+│       ├── openrouter.ts           # OpenRouter adapter
+│       ├── sandbox.ts              # Sandbox adapter + fallback
+│       ├── registry.ts             # 5-tier precedence resolver & model cache
+│       └── *.test.ts               # Adapter, discovery & registry tests
 │
 ├── core/                           # Core utilities
 │   ├── logger.ts                   # Centralised error logger
@@ -769,37 +877,45 @@ astrabot/
 │       ├── index.ts                # Re-exports
 │       ├── retry-config.ts         # ErrorCategory, RetryConfig, presets
 │       ├── retry-engine.ts         # withRetry(), RetryPresets
-│       └── error-classifier.ts     # Error classification
+│       ├── error-classifier.ts     # Error classification
+│       └── error-classifier.test.ts
 │
 ├── tui/                            # Terminal UI
 │   ├── terminal-md.ts              # Markdown-to-terminal rendering
-│   ├── spinner.ts                  # Animated spinner (metabolic rate engine)
+│   ├── spinner.ts                  # ANSI-safe streaming spinner
+│   ├── spinner.test.ts             # Spinner & ANSI truncation tests
 │   └── wakeup.ts                   # ASCII banner + mode selection
 │
 ├── modes/                          # Interaction modes
 │   ├── cli.ts                      # CLI mode loop
 │   ├── auto.ts                     # Auto mode (intent classifier)
-│   ├── setup.ts                    # Setup wizard
+│   ├── local-setup.ts              # Streamlined Local LLM auto-discovery flow
+│   ├── setup-state.ts              # Non-destructive provider/profile state helpers
+│   ├── setup.ts                    # Top-level setup wizard
+│   ├── setup.test.ts               # Provider-switching & setup state tests
+│   ├── stream-helpers.ts           # Shared reasoning/text stream & hint helper
 │   ├── agent/                      # Agent mode
 │   │   ├── types.ts                # ActionType, ActionLog, AgentConfig
 │   │   ├── action-tracker.ts       # Append-only action log
-│   │   ├── agent-tools.ts          # 35+ Vercel AI SDK tools
+│   │   ├── agent-tools.ts          # 39 Vercel AI SDK tools
 │   │   ├── browser-service.ts      # Playwright browser manager
-│   │   ├── browser-tools.ts        # 23 Playwright-based browser tools
+│   │   ├── browser-tools.ts        # 26 Playwright-based browser tools
 │   │   ├── tool-executor.ts        # Staging overlay + implementations
 │   │   ├── diff-view.ts            # Unified diff generation
 │   │   ├── approval.ts             # Approval flow
-│   │   └── orchestrator.ts         # Full agent lifecycle
+│   │   ├── orchestrator.ts         # Full agent lifecycle
+│   │   └── *.test.ts               # browser-tools & tool-executor tests
 │   ├── ask/                        # Ask mode
 │   │   └── orchestrator.ts         # Read-only Q&A
 │   ├── plan/                       # Plan mode
 │   │   ├── types.ts                # PlanStep, Plan interfaces
 │   │   ├── planner.ts              # LLM-structured planning
 │   │   ├── selection.ts            # Step selection UI
-│   │   ├── web-tools.ts            # Firecrawl web tools
+│   │   ├── web-tools.ts            # Firecrawl / fallback web tools
 │   │   └── orchestrator.ts         # Plan → select → execute → approve
 │   ├── mcp/                        # Model Context Protocol
-│   │   └── manager.ts              # MCP client and server proxy manager
+│   │   ├── manager.ts              # MCP v2 client and server proxy manager
+│   │   └── manager.test.ts         # MCP lifecycle & stdio integration tests
 │   └── multi/                      # Multi-agent mode
 │       ├── types.ts                # Full type system
 │       ├── agent-pool-manager.ts   # Agent registration & tracking
@@ -807,7 +923,8 @@ astrabot/
 │       ├── multi-agent-orchestrator.ts  # Strategy dispatch
 │       ├── workflow-builder.ts     # Fluent API + templates
 │       ├── examples.ts             # Example workflows
-│       └── orchestrator.ts         # AI workflow designer + execution
+│       ├── orchestrator.ts         # AI workflow designer + execution
+│       └── multi-agent-orchestrator.test.ts
 │
 ├── session/                        # Session management
 │   ├── index.ts                    # Re-exports
@@ -834,14 +951,8 @@ astrabot/
 │   ├── neon-tetris.html            # Neon Tetris
 │   └── neon-rush.html              # Neon Rush arcade game
 │
-├── tests/
-│   └── cli.test.ts                 # CLI smoke tests
-│
-└── private/                        # Internal planning (not shipped)
-    ├── available-tools.md
-    ├── future.md
-    ├── mcp.md
-    └── suggestions.md
+└── tests/
+    └── cli.test.ts                 # CLI smoke tests
 ```
 
 ---
@@ -852,17 +963,24 @@ astrabot/
 
 | Package | Version | Purpose |
 |---------|---------|---------|
+| `ai` | ^6.0.209 | Vercel AI SDK core & `ToolLoopAgent` |
+| `@ai-sdk/mcp` | ^2.0.0 | MCP client & stdio transport |
+| `@ai-sdk/openai-compatible` | ^2.0.96 | Local OpenAI-compatible runtime provider adapter |
+| `@modelcontextprotocol/sdk` | ^1.29.0 | Model Context Protocol SDK |
 | `@openrouter/ai-sdk-provider` | ^2.9.0 | OpenRouter LLM provider |
 | `@clack/prompts` | ^1.4.0 | Interactive terminal prompts |
 | `@clack/core` | ^1.3.1 | Core prompt primitives |
 | `@mendable/firecrawl-js` | ^4.25.1 | Firecrawl SDK |
+| `playwright` | ^1.61.1 | Browser automation engine |
 | `commander` | ^15.0.0 | CLI argument parsing |
 | `chalk` | ^5.6.2 | Terminal string styling |
 | `figlet` | ^1.11.0 | ASCII art banner |
+| `ink` | ^7.1.1 | Terminal React UI renderer dependency |
+| `react` | ^19.2.8 | React runtime for Ink |
 | `marked` | ^18.0.4 | Markdown parser |
 | `marked-terminal` | ^7.3.0 | Markdown terminal renderer |
 | `diff` | ^9.0.0 | Unified diff generation |
-| `dotenv` | ^17.4.2 | .env file loading |
+| `dotenv` | ^17.4.2 | `.env` file loading |
 | `docx` | ^9.7.1 | Word document generation |
 | `@types/node` | ^25.9.1 | Node.js type definitions |
 | `@types/marked-terminal` | ^6.1.1 | Type definitions |
@@ -890,17 +1008,19 @@ astrabot/
 ## 17. Roadmap
 
 - [x] ~~Streaming token output~~ — implemented in v0.1.2
-- [x] ~~Direct prompt argument~~ — `astra "goal"` auto-runs via auto-router
-- [x] ~~Sandbox mode~~ — implemented in v0.1.3
-- [x] ~~Session store cache~~ — implemented in v0.1.3
+- [x] ~~Direct prompt argument~~ — `astra "goal"` runs Agent Mode (`--auto` uses intent router)
+- [x] ~~Layered JSON/JSONC configuration~~ — `astra.json` / `astra.jsonc` (`config/`)
+- [x] ~~Sandbox mode~~ — implemented in v0.1.3 (`openrouter/free` + OpenRouter fallback)
+- [x] ~~Session store cache~~ — implemented in v0.1.3 (with exit flush)
 - [x] ~~Cross-platform installers~~ — implemented in v0.1.3
 - [x] ~~Skills system~~ — 5 built-in skills
 - [x] ~~Centralised error logger~~ — implemented with rotating file output
 - [x] ~~Sandbox remote server~~ — migrated in v0.1.5
 - [x] ~~Persistent action history across sessions~~ — implemented in v0.1.7
-- [x] ~~Playwright browser control~~ — implemented in v0.1.7
-- [x] ~~Model Context Protocol (MCP) integration~~ — implemented in v0.1.7
-- [x] ~~Workspace context (ASTRA.md)~~ — implemented in v0.1.7
+- [x] ~~Local LLM support~~ — OpenAI-compatible provider registry (`ai/providers/`), `astra setup` discovery, profiles & smart context budgeting
+- [x] ~~Playwright browser control~~ — 26 tools implemented (with on-demand core subset for local models)
+- [x] ~~Model Context Protocol (MCP) integration~~ — implemented in v0.1.7 (v2 client & 60s timeout)
+- [x] ~~Workspace context (`ASTRA.md`)~~ — implemented in v0.1.7
 - [ ] Telegram mode
 - [ ] Undo/redo support via action log replay
 - [ ] Configurable tool allowlists per mode
@@ -923,14 +1043,14 @@ User Input (goal)
          │ agent.stream()
          ▼
 ┌─────────────────┐
-│  ToolLoopAgent   │──── 60+ tools available
+│  ToolLoopAgent   │──── 65+ built-in + MCP tools available
 │  (Vercel AI SDK) │◄──── max 50 steps
 │                  │◄──── context summary (if resuming)
 └────────┬────────┘
          │ tool calls (onStepFinish)
          ▼
     ┌─────────┐
-    │ Terminal │──── green * tool_name {params}
+    │ Terminal │──── ANSI-safe streaming + step telemetry
     └────┬────┘
          │ agent finishes
          ▼
@@ -945,9 +1065,10 @@ User Input (goal)
 └────────┬─────────────────┘
          │
          ▼
-    ┌──────────┐
-    │ endSession│──── LLM summary + persist to disk
-    └──────────┘
+    ┌──────────────────────┐
+    │ finally cleanup      │──── endSession() + flushSessionStore()
+    │                      │     + BrowserService.shutdown() + McpProxyManager.shutdown()
+    └──────────────────────┘
 ```
 
 ### Multi-Agent Mode Flow
@@ -964,13 +1085,13 @@ User selects template or builds custom workflow
 └────────┬─────────────────┘
          │ strategy.dispatch()
          ▼
-┌──────────────────────────────────────────────┐
-│ Sequential: for each agent → executeAgent()   │
-│ Parallel: batch Promise.all(executeAgent())   │
-│ Hierarchical: coordinator first, then specs   │
-│ Collaborative: round-robin + MessageBroker    │
-│ DAG: dependency-aware scheduling              │
-└────────┬─────────────────────────────────────┘
+┌──────────────────────────────────────────────────────┐
+│ Sequential: for each agent → executeAgent()           │
+│ Parallel: batch Promise.allSettled(executeWithTimeout)│
+│ Hierarchical: coordinator first, then specs           │
+│ Collaborative: round-robin + MessageBroker            │
+│ DAG: dependency scheduling + failure propagation      │
+└────────┬─────────────────────────────────────────────┘
          │ each agent:
          ▼
 ┌─────────────────────┐
@@ -986,9 +1107,9 @@ User selects template or builds custom workflow
 └────────┬─────────────────┘
          │ each executor.applyApprovedFromTracker()
          ▼
-    ┌──────────┐
-    │ Applied   │
-    └──────────┘
+    ┌──────────────────────┐
+    │ Applied & Cleaned Up  │──── endMultiSession() + flushSessionStore() + MCP shutdown
+    └──────────────────────┘
 ```
 
 ### Sandbox Mode Flow
@@ -1010,18 +1131,18 @@ User runs: astra sandbox
 └──────────────────────┘
     │
     ▼
-Subsequent AI calls:
+Subsequent AI calls (getAgentModel):
     │
     ▼
 ┌──────────────────────┐
 │ getSandboxApiKey()   │
-│ 1. Check keychain    │
-│ 2. Check mem cache   │──── 5-min TTL
+│ 1. Check keychain    │───(missing + OPENROUTER_API_KEY set)──► Warn & fall back
+│ 2. Check mem cache   │──── 5-min TTL                           to standard OpenRouter
 │ 3. Fetch from server │──── GET /api/key (HMAC-signed)
 │    + validate        │
 │    + cache + store   │
 └──────────────────────┘
     │
     ▼
-Use key for OpenRouter API calls with owl-alpha model
+Use key for OpenRouter API calls with openrouter/free (SANDBOX_MODEL)
 ```

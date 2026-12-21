@@ -16,27 +16,75 @@
       "type": "string",
       "description": "Cheap model for titles/summaries. Falls back to model."
     },
-    "provider": {
+    "activeProfile": {
+      "type": "string",
+      "description": "Name of the active profile under profiles."
+    },
+    "local": {
       "type": "object",
-      "description": "Provider configuration keyed by provider id.",
+      "description": "Local OpenAI-compatible provider settings.",
+      "properties": {
+        "backend": { "enum": ["ollama", "unsloth", "llama-cpp", "lmstudio", "vllm", "openai-compatible"] },
+        "baseUrl": { "type": "string" },
+        "model": { "type": "string" },
+        "apiKey": { "type": "string", "description": "Reference {env:ASTRA_LOCAL_API_KEY} (do not store plaintext secrets)." },
+        "timeoutMs": { "type": "number", "minimum": 1 },
+        "contextWindow": { "type": "integer", "minimum": 1 },
+        "thinking": { "enum": ["auto", "on", "off"] },
+        "structuredOutputs": { "type": "boolean" },
+        "toolProfile": { "enum": ["auto", "full", "core"] },
+        "extraBody": { "type": "object", "additionalProperties": true }
+      },
+      "additionalProperties": true
+    },
+    "profiles": {
+      "type": "object",
+      "description": "Named provider/model profiles switchable via astra profile use <name>.",
       "additionalProperties": {
         "type": "object",
         "properties": {
-          "models": { "type": "array", "items": { "type": "string" } },
-          "disabled": { "type": "boolean" },
-          "options": {
+          "provider": { "enum": ["openrouter", "sandbox", "ollama", "unsloth", "llama-cpp", "lmstudio", "vllm", "openai-compatible"] },
+          "backend": { "enum": ["ollama", "unsloth", "llama-cpp", "lmstudio", "vllm", "openai-compatible"] },
+          "baseUrl": { "type": "string" },
+          "model": { "type": "string" },
+          "apiKey": { "type": "string" },
+          "timeoutMs": { "type": "number", "minimum": 1 },
+          "contextWindow": { "type": "integer", "minimum": 1 },
+          "thinking": { "enum": ["auto", "on", "off"] },
+          "structuredOutputs": { "type": "boolean" },
+          "toolProfile": { "enum": ["auto", "full", "core"] },
+          "extraBody": { "type": "object", "additionalProperties": true }
+        },
+        "required": ["provider"],
+        "additionalProperties": true
+      }
+    },
+    "provider": {
+      "oneOf": [
+        { "enum": ["openrouter", "sandbox", "ollama", "unsloth", "llama-cpp", "lmstudio", "vllm", "openai-compatible"] },
+        {
+          "type": "object",
+          "description": "Provider configuration keyed by provider id.",
+          "additionalProperties": {
             "type": "object",
             "properties": {
-              "apiKey": { "type": "string", "description": "Literal key or {env:VAR}/{file:path}" },
-              "baseURL": { "type": "string" },
-              "timeout": { "type": ["number", "boolean"] },
-              "chunkTimeout": { "type": "number" }
+              "models": { "type": "array", "items": { "type": "string" } },
+              "disabled": { "type": "boolean" },
+              "options": {
+                "type": "object",
+                "properties": {
+                  "apiKey": { "type": "string", "description": "Literal key or {env:VAR}/{file:path}" },
+                  "baseURL": { "type": "string" },
+                  "timeout": { "type": ["number", "boolean"] },
+                  "chunkTimeout": { "type": "number" }
+                },
+                "additionalProperties": true
+              }
             },
             "additionalProperties": true
           }
-        },
-        "additionalProperties": true
-      }
+        }
+      ]
     },
     "permission": {
       "oneOf": [

@@ -1,6 +1,4 @@
 import chalk from "chalk";
-import { generateText, stepCountIs } from "ai";
-import { getAgentModel } from "../ai";
 import type { ActionTracker } from "../modes/agent/action-tracker";
 import type { SessionMode, SessionEntry, TranscriptMessage } from "./store";
 import {
@@ -11,6 +9,7 @@ import {
   updateSession,
   deleteSession,
   appendTranscript,
+  flushSessionStore,
 } from "./store";
 import { captureSessionContext, buildContextSummary } from "./session-context";
 import { ActionHistoryManager } from "./action-history";
@@ -64,7 +63,11 @@ export function beginSession(opts: {
   /** If true, silently resume when a clear prior session exists. Default: true. */
   autoResume?: boolean;
 }): BeginSessionResult {
-  const autoResume = opts.autoResume ?? true;
+  const skipAutoResume = Boolean((globalThis as any).__ASTRA_SKIP_AUTO_RESUME__);
+  if (skipAutoResume) {
+    delete (globalThis as any).__ASTRA_SKIP_AUTO_RESUME__;
+  }
+  const autoResume = (opts.autoResume ?? true) && !skipAutoResume;
 
   // ── 1. Explicit resume
   if (opts.resumeSessionId) {
@@ -153,7 +156,7 @@ export async function endSession(
   const appliedActions = approvedActionsList.length;
   const rejectedActions = actions.filter((a) => a.status === "rejected").length;
 
-  const summary = await summariseSession(actions, agentResponse);
+  const summary = summariseSession(actions, agentResponse);
 
   // Sync to historical log upon runtime compilation/exit
   if (approvedActionsList.length > 0) {
@@ -174,6 +177,7 @@ export async function endSession(
     },
     actions
   );
+  flushSessionStore();
 }
 
 // 3. Update your endMultiSession function:
@@ -209,7 +213,7 @@ export async function endMultiSession(
   const multiAgentApprovedActions = allActions.filter((a) => a.status === "approved");
 
   const combinedResponse = responses.join("\n\n");
-  const summary = await summariseSession(allActions, combinedResponse);
+  const summary = summariseSession(allActions, combinedResponse);
 
   // Sync the aggregated multi-agent workspace tree globally
   if (multiAgentApprovedActions.length > 0) {
@@ -229,6 +233,7 @@ export async function endMultiSession(
     },
     allActions
   );
+  flushSessionStore();
 }
 
 /**
@@ -358,41 +363,34 @@ function isRelated(session: SessionEntry, newGoal: string): boolean {
   return ratio >= 0.3; // ≥30% keyword overlap
 }
 
-// ── LLM Summarisation ─────────────────────────────────────────────────────
+// ── Fast Local Summarisation ──────────────────────────────────────────────
 
-async function summariseSession(
+function summariseSession(
   actions: readonly { type: string; path: string; status: string }[],
   agentResponse: string
-): Promise<string> {
-  const actionsSummary = actions
-    .slice(0, 40)
-    .map((a) => `- ${a.type} ${a.path} [${a.status}]`)
-    .join("\n");
+): string {
+  const created = actions.filter((a) => a.type === "file_create" && a.status === "approved").length;
+  const modified = actions.filter((a) => a.type === "file_modify" && a.status === "approved").length;
+  const deleted = actions.filter((a) => a.type === "file_delete" && a.status === "approved").length;
+  const executed = actions.filter((a) => a.type === "tool_execute" && a.status === "approved").length;
 
-  try {
-    const result = await generateText({
-      model: await getAgentModel(),
-      stopWhen: stepCountIs(1),
-      prompt: [
-        "Summarise this coding session in 2-3 concise sentences.",
-        "Focus on: what was the goal, what key files were changed, and the outcome.",
-        "If there are incomplete tasks, mention them.",
-        "",
-        "Actions:",
-        actionsSummary,
-        "",
-        "Agent's final response:",
-        agentResponse.slice(0, 2_000),
-      ].join("\n"),
-    });
-    return result.text.trim();
-  } catch {
-    const created = actions.filter((a) => a.type === "file_create").length;
-    const modified = actions.filter((a) => a.type === "file_modify").length;
-    const deleted = actions.filter((a) => a.type === "file_delete").length;
-    const approved = actions.filter((a) => a.status === "approved").length;
-    return `Session completed. ${created} files created, ${modified} modified, ${deleted} deleted. ${approved} actions approved.`;
+  const actionParts: string[] = [];
+  if (created > 0) actionParts.push(`${created} created`);
+  if (modified > 0) actionParts.push(`${modified} modified`);
+  if (deleted > 0) actionParts.push(`${deleted} deleted`);
+  if (executed > 0) actionParts.push(`${executed} command(s) run`);
+
+  const normalized = agentResponse.replace(/\s+/g, " ").trim();
+  const snippet =
+    normalized.length > 220 ? normalized.slice(0, 220).trimEnd() + "…" : normalized;
+
+  if (actionParts.length > 0 && snippet) {
+    return `${actionParts.join(", ")}. ${snippet}`;
   }
+  if (actionParts.length > 0) {
+    return `Session completed (${actionParts.join(", ")}).`;
+  }
+  return snippet || "Session completed.";
 }
 
 // ── Formatting helpers ────────────────────────────────────────────────────

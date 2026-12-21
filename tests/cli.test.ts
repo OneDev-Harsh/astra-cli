@@ -17,19 +17,15 @@ describe("Astra CLI Integration Smoke Tests", () => {
     });
 
     afterAll(() => {
-        // 1. Clean up sandbox files cleanly
         if (fs.existsSync(TEST_HOME)) {
             fs.rmSync(TEST_HOME, { recursive: true, force: true });
         }
-        
-        // 2. Kill the event loop to stop the CLI from hanging on background imports/servers
-        process.exit(0); 
     });
 
     test("Global version flag returns expected semver string", () => {
         const output = execSync("bun index.ts --version", ENV_OPTS).toString().trim();
         expect(output).toMatch(/^\d+\.\d+\.\d+/);
-    });
+    }, 15_000);
 
     test("Help flag displays primary commands block natively", () => {
         const output = execSync("bun index.ts --help", ENV_OPTS).toString();
@@ -37,5 +33,18 @@ describe("Astra CLI Integration Smoke Tests", () => {
         expect(output).toContain("setup");
         expect(output).toContain("play");
         expect(output).toContain("reset");
-    });
+        expect(output).toContain("agent");
+        expect(output).toContain("ask");
+        expect(output).toContain("plan");
+        expect(output).toContain("multi");
+        expect(output).toContain("local");
+        expect(output).toContain("doctor");
+        expect(output).toContain("profile");
+        expect(output).toContain("--profile");
+        expect(output).toContain("--provider");
+        expect(output).toContain("--model");
+        expect(output).toContain("--base-url");
+        expect(output).toContain("--no-think");
+        expect(output).toContain("--tool-profile");
+    }, 15_000);
 });

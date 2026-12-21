@@ -203,10 +203,21 @@ export class ToolExecutor {
     const segments = norm.split("/");
     const base = segments[segments.length - 1] ?? "";
 
+    // Explicitly allow example env templates even when .env* is excluded
+    if (base === ".env.example") return false;
+
     for (const pat of this.config.excludePatterns) {
       if (pat === "*.log" && base.endsWith(".log")) return true;
       if (pat === ".env*" && base.startsWith(".env")) return true;
-      if (pat.includes("*")) continue;
+      if (pat.includes("*")) {
+        const escaped = pat
+          .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+          .replace(/\*/g, "[^/]*")
+          .replace(/\?/g, "[^/]");
+        const re = new RegExp(`^${escaped}$`, "i");
+        if (re.test(base) || re.test(norm)) return true;
+        continue;
+      }
       if (segments.includes(pat) || norm === pat || norm.startsWith(`${pat}/`)) return true;
     }
     return false;
@@ -238,8 +249,29 @@ export class ToolExecutor {
     return this.norm(rel);
   }
 
+  getTracker(): ActionTracker {
+    return this.tracker;
+  }
+
   readFile(rel: string): string {
     this.assertNotExcluded(rel, "read_file");
+    const key = this.norm(rel);
+
+    // Check staged deletions and staged overlay before touching disk/cache
+    if (this.deleted.has(key)) {
+      throw new Error(`File not found: ${rel}`);
+    }
+    if (this.overlay.has(key)) {
+      const stagedText = this.overlay.get(key)!;
+      this.tracker.log({
+        type: "code_analysis",
+        path: key,
+        details: { toolName: "read_file", toolResult: `[staged: ${stagedText.length} chars]` },
+        status: "executed",
+      });
+      return stagedText;
+    }
+
     const abs = this.resolveSafe(rel);
 
     // Check file cache first
@@ -247,8 +279,8 @@ export class ToolExecutor {
     if (cached !== undefined) {
       this.tracker.log({
         type: "code_analysis",
-        path: this.norm(rel),
-        details: { after: cached, toolName: "read_file" },
+        path: key,
+        details: { toolName: "read_file", toolResult: `[cached: ${cached.length} chars]` },
         status: "executed",
       });
       return cached;
@@ -264,8 +296,8 @@ export class ToolExecutor {
     this.fileCache.set(abs, text);
     this.tracker.log({
       type: "code_analysis",
-      path: this.norm(rel),
-      details: { after: text, toolName: "read_file" },
+      path: key,
+      details: { toolName: "read_file", toolResult: `[${text.length} chars]` },
       status: "executed",
     });
     return text;
@@ -276,7 +308,7 @@ export class ToolExecutor {
     this.assertNotExcluded(rel, "create_file");
     const key = this.norm(rel);
     const abs = this.resolveSafe(rel);
-    if (fs.existsSync(abs) && !this.deleted.has(key)) {
+    if ((fs.existsSync(abs) || this.overlay.has(key)) && !this.deleted.has(key)) {
       throw new Error(`create_file: already exists: ${rel}`);
     }
     this.deleted.delete(key);
@@ -343,7 +375,12 @@ export class ToolExecutor {
 
     const lines: string[] = [];
     const walk = (dir: string, prefix: string) => {
-      const entries = fs.readdirSync(dir, { withFileTypes: true });
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
       for (const ent of entries) {
         const full = path.join(dir, ent.name);
         const relP = path.relative(this.config.codebasePath, full);
@@ -378,7 +415,7 @@ export class ToolExecutor {
     const results: string[] = [];
     const regexFromGlob = (g: string): RegExp => {
       const escaped = g
-        .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+        .replace(/[.+^${}()|[\]\\*?]/g, "\\$&")
         .replace(/\\\*\\\*\//g, "(?:.+/)?")
         .replace(/\\\*\\\*/g, ".*")
         .replace(/\\\*/g, "[^/]*")
@@ -388,7 +425,13 @@ export class ToolExecutor {
     const nameRe = regexFromGlob(globPattern.replace(/\\/g, "/"));
 
     const walk = (dir: string) => {
-      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const ent of entries) {
         const full = path.join(dir, ent.name);
         const relP = path.relative(this.config.codebasePath, full).split(path.sep).join("/");
         if (this.excluded(relP)) continue;
@@ -417,20 +460,44 @@ export class ToolExecutor {
     if (fs.statSync(rootAbs).isDirectory()) walk(rootAbs);
     else {
       const relP = path.relative(this.config.codebasePath, rootAbs).split(path.sep).join("/");
-      results.push(relP);
+      const base = path.basename(rootAbs);
+      if (!this.excluded(relP) && (nameRe.test(relP) || nameRe.test(base))) {
+        let matched = true;
+        if (contentQuery) {
+          if (!isProbablyTextFile(rootAbs)) {
+            matched = false;
+          } else {
+            const cached = this.fileCache.get(rootAbs);
+            if (cached !== undefined) {
+              matched = cached.includes(contentQuery);
+            } else {
+              const stat = fs.statSync(rootAbs);
+              if (stat.size > this.config.maxFileSizeToRead) {
+                matched = false;
+              } else {
+                const text = fs.readFileSync(rootAbs, "utf8");
+                this.fileCache.set(rootAbs, text);
+                matched = text.includes(contentQuery);
+              }
+            }
+          }
+        }
+        if (matched) results.push(relP);
+      }
     }
 
     const out = [...new Set(results)].sort().join("\n");
     this.tracker.log({
       type: "code_analysis",
       path: this.norm(rootRel),
-      details: { after: out || "(no matches)", toolName: "search_files" },
+      details: { toolName: "search_files", toolResult: `${results.length} match(es)` },
       status: "executed",
     });
     return out || "(no matches)";
   }
 
   analyzeCodebase(rootRel: string): string {
+    this.assertNotExcluded(rootRel, "analyze_codebase");
     const rootAbs = this.resolveSafe(rootRel);
     if (!fs.existsSync(rootAbs)) throw new Error(`analyze_codebase: not found: ${rootRel}`);
 
@@ -477,6 +544,23 @@ export class ToolExecutor {
     const result: Record<string, string> = {};
     for (const rel of paths) {
       this.assertNotExcluded(rel, "read_multiple_files");
+      const key = this.norm(rel);
+
+      if (this.deleted.has(key)) {
+        throw new Error(`File not found: ${rel}`);
+      }
+      if (this.overlay.has(key)) {
+        const stagedText = this.overlay.get(key)!;
+        this.tracker.log({
+          type: "code_analysis",
+          path: key,
+          details: { toolName: "read_multiple_files", toolResult: `[staged: ${stagedText.length} chars]` },
+          status: "executed",
+        });
+        result[rel] = stagedText;
+        continue;
+      }
+
       const abs = this.resolveSafe(rel);
 
       // Check file cache first
@@ -484,8 +568,8 @@ export class ToolExecutor {
       if (cached !== undefined) {
         this.tracker.log({
           type: "code_analysis",
-          path: this.norm(rel),
-          details: { after: cached, toolName: "read_multiple_files" },
+          path: key,
+          details: { toolName: "read_multiple_files", toolResult: `[cached: ${cached.length} chars]` },
           status: "executed",
         });
         result[rel] = cached;
@@ -500,8 +584,8 @@ export class ToolExecutor {
       this.fileCache.set(abs, content);
       this.tracker.log({
         type: "code_analysis",
-        path: this.norm(rel),
-        details: { after: content, toolName: "read_multiple_files" },
+        path: key,
+        details: { toolName: "read_multiple_files", toolResult: `[${content.length} chars]` },
         status: "executed",
       });
       result[rel] = content;
@@ -509,13 +593,14 @@ export class ToolExecutor {
     return result;
   }
 
-  replaceInFile(rel: string, search: string, replace: string): string {
+  replaceInFile(rel: string, search: string, replace: string, replaceAll = false): string {
     if (!this.config.tools.allowFileModification) throw new Error("File modification disabled");
+    if (!search) throw new Error("replace_in_file: search string cannot be empty");
     this.assertNotExcluded(rel, "replace_in_file");
     const before = this.getEffectiveText(rel);
     if (before === undefined) throw new Error(`File not found: ${rel}`);
     if (!before.includes(search)) throw new Error(`Search text not found in ${rel}`);
-    const after = before.replace(search, replace);
+    const after = replaceAll ? before.split(search).join(replace) : before.replace(search, replace);
     const key = this.norm(rel);
     this.overlay.set(key, after);
     this.deleted.delete(key);
@@ -558,6 +643,29 @@ export class ToolExecutor {
     const key = this.norm(rel);
     this.overlay.delete(key);
     this.deleted.delete(key);
+
+    // Rebuild overlay/deleted state for `key` from any remaining non-rejected actions
+    const remaining = this.tracker
+      .getActions()
+      .filter(
+        (a) =>
+          this.norm(a.path) === key &&
+          (a.status === "pending" || a.status === "approved") &&
+          !this.appliedActionIds.has(a.id),
+      )
+      .sort((a, b) => a.timestamp.getTime() - b.timestamp.getTime());
+
+    for (const action of remaining) {
+      if (action.type === "file_create" || action.type === "file_modify") {
+        if (action.details.after !== undefined) {
+          this.deleted.delete(key);
+          this.overlay.set(key, action.details.after);
+        }
+      } else if (action.type === "file_delete") {
+        this.overlay.delete(key);
+        this.deleted.add(key);
+      }
+    }
   }
 
   discardChanges(): string {
@@ -591,6 +699,7 @@ export class ToolExecutor {
   }
 
   runCommand(command: string, cwd?: string) {
+    if (!this.config.tools.allowShellExecution) throw new Error("Shell execution disabled");
     const resolvedCwd = cwd ? this.resolveSafe(cwd) : this.config.codebasePath;
     const result = spawnSync(command, {
       cwd: resolvedCwd,
@@ -604,14 +713,15 @@ export class ToolExecutor {
   runBackgroundCommand(args: { command: string; cwd?: string }): string {
     if (!this.config.tools.allowShellExecution) throw new Error("Shell execution disabled");
     const resolvedCwd = args.cwd ? this.resolveSafe(args.cwd) : this.config.codebasePath;
+    const child = spawn(args.command, { cwd: resolvedCwd, shell: true, detached: true, stdio: "ignore" });
+    child.unref();
+    // Log as already executed so applyApprovedFromTracker() does not synchronously re-run a background daemon
     this.tracker.log({
       type: "tool_execute",
       path: "shell",
       details: { command: args.command, toolName: "run_background_command" },
-      status: "pending",
+      status: "executed",
     });
-    const child = spawn(args.command, { cwd: resolvedCwd, shell: true, detached: true, stdio: "ignore" });
-    child.unref();
     return `Background process started (pid ${child.pid}): ${args.command}`;
   }
 
@@ -822,7 +932,17 @@ export class ToolExecutor {
   skillRoots(): string[] {
     const extra =
       process.env.SKILLS_DIRS?.split(/[;]/).map((s: string) => s.trim()).filter(Boolean) ?? [];
-    return [...extra, path.join(homedir(), ".cursor/skills-cursor"), path.join(homedir(), ".claude/skills")];
+    const workspaceSkills = path.join(this.config.codebasePath, ".skills");
+    const builtinSkills = path.resolve(import.meta.dir, "../../.skills");
+    return [
+      ...new Set([
+        workspaceSkills,
+        builtinSkills,
+        ...extra,
+        path.join(homedir(), ".cursor/skills-cursor"),
+        path.join(homedir(), ".claude/skills"),
+      ]),
+    ];
   }
 
   listSkills(): string {
@@ -830,7 +950,13 @@ export class ToolExecutor {
     for (const root of this.skillRoots()) {
       if (!fs.existsSync(root)) continue;
       const walk = (dir: string) => {
-        for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        let entries: fs.Dirent[];
+        try {
+          entries = fs.readdirSync(dir, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        for (const ent of entries) {
           const full = path.join(dir, ent.name);
           if (ent.isDirectory()) walk(full);
           else if (ent.name === "SKILL.md") lines.push(full);
@@ -908,17 +1034,21 @@ export class ToolExecutor {
       if (!a) continue;
       try {
         if (a.type === "file_delete") {
-          fs.rmSync(this.resolveSafe(p), { force: true });
+          const target = this.resolveSafe(p);
+          fs.rmSync(target, { force: true });
+          this.fileCache.clear();
         } else {
           const target = this.resolveSafe(p);
           fs.mkdirSync(path.dirname(target), { recursive: true });
           fs.writeFileSync(target, a.details.after ?? "", "utf8");
+          this.fileCache.set(target, a.details.after ?? "");
         }
         
         for (const op of ops) {
           this.appliedActionIds.add(op.id);
           successfullyAppliedActions.push(op);
         }
+        this.discardStagedPath(p);
       } catch (e) {
         errors.push(String(e));
       }

@@ -1,25 +1,54 @@
 import fs from "fs";
 import path from "path";
-import { homedir } from "os";
 import dotenv from "dotenv";
+import { getConfig, getConfigDir as getResolvedConfigDir, getConfigSources, deepMerge } from "../config/index.ts";
 
-const CONFIG_DIR = path.join(homedir(), ".astra");
-const CONFIG_FILE = path.join(CONFIG_DIR, ".env");
+let loadedDir: string | null = null;
+const dotenvOnlyKeys = new Set<string>();
 
-let loaded = false;
+function getEnvFilePath(): string {
+  return path.join(getResolvedConfigDir(), ".env");
+}
 
 /**
- * Ensure the ~/.astra/.env file is loaded into process.env.
- * Only runs once; subsequent calls are a no-op.
+ * Ensure `<configDir>/.env` is loaded into process.env.
+ * Reloads if `ASTRA_CONFIG_DIR` changes between calls; skips re-reading otherwise.
  */
 function ensureConfigLoaded(): void {
-  if (loaded) return;
+  const currentDir = getResolvedConfigDir();
+  if (loadedDir === currentDir) return;
 
-  if (fs.existsSync(CONFIG_FILE)) {
-    dotenv.config({ path: CONFIG_FILE, override: false });
+  dotenvOnlyKeys.clear();
+  const envFile = getEnvFilePath();
+  if (fs.existsSync(envFile)) {
+    const parsed = dotenv.parse(fs.readFileSync(envFile, "utf8"));
+    for (const [k, v] of Object.entries(parsed)) {
+      if (process.env[k] === undefined) {
+        process.env[k] = v;
+        dotenvOnlyKeys.add(k);
+      }
+    }
   }
 
-  loaded = true;
+  loadedDir = currentDir;
+}
+
+/**
+ * Distinguish true shell/process env overrides (Tier 2) from legacy values
+ * that were only injected by `<configDir>/.env` (Tier 4).
+ */
+export function getEnvSource(key: string): "process" | "dotenv" | "unset" {
+  ensureConfigLoaded();
+  if (process.env[key] === undefined) return "unset";
+  return dotenvOnlyKeys.has(key) ? "dotenv" : "process";
+}
+
+/**
+ * Return an env var ONLY if it originated from the external process environment
+ * (not loaded solely from `<configDir>/.env`).
+ */
+export function getProcessEnvOnly(key: string): string | undefined {
+  return getEnvSource(key) === "process" ? process.env[key] : undefined;
 }
 
 /**
@@ -35,14 +64,14 @@ export function getEnv(key: string): string | undefined {
  * Return the path to the config file.
  */
 export function getConfigPath(): string {
-  return CONFIG_FILE;
+  return getEnvFilePath();
 }
 
 /**
  * Return the path to the config directory.
  */
 export function getConfigDir(): string {
-  return CONFIG_DIR;
+  return getResolvedConfigDir();
 }
 
 /**
@@ -50,13 +79,20 @@ export function getConfigDir(): string {
  * if it doesn't exist. Overwrites existing values for the same key.
  */
 export function saveConfig(entries: Record<string, string>): void {
+  const configDir = getResolvedConfigDir();
+  const configFile = getEnvFilePath();
+
   // Read existing content so we can merge
   let existing = "";
-  if (fs.existsSync(CONFIG_FILE)) {
-    existing = fs.readFileSync(CONFIG_FILE, "utf8");
+  if (fs.existsSync(configFile)) {
+    existing = fs.readFileSync(configFile, "utf8");
   }
 
-  const lines = existing.split("\n");
+  const lines = existing ? existing.replace(/\r\n/g, "\n").split("\n") : [];
+  // Drop a single trailing blank line produced by trailing newline so we don't accumulate empty lines
+  if (lines.length > 0 && lines[lines.length - 1] === "") {
+    lines.pop();
+  }
   const keys = new Set(Object.keys(entries));
 
   // Update existing lines that match a key
@@ -82,57 +118,94 @@ export function saveConfig(entries: Record<string, string>): void {
   }
 
   // Append any keys that weren't already present
-  for (const [key, value] of Object.entries(entries)) {
+  for (const key of keys) {
+    const value = entries[key];
     if (value) {
       updated.push(`${key}=${value}`);
     }
   }
 
   // Ensure directory exists
-  if (!fs.existsSync(CONFIG_DIR)) {
-    fs.mkdirSync(CONFIG_DIR, { recursive: true });
+  if (!fs.existsSync(configDir)) {
+    fs.mkdirSync(configDir, { recursive: true });
   }
 
-  fs.writeFileSync(CONFIG_FILE, updated.join("\n") + "\n", "utf8");
+  fs.writeFileSync(configFile, updated.join("\n") + "\n", "utf8");
 
-  // Also inject into current process so the user doesn't have to restart
+  // Also inject into current process immediately (even if ensureConfigLoaded already ran)
   ensureConfigLoaded();
+  for (const [key, value] of Object.entries(entries)) {
+    if (value === "") {
+      delete process.env[key];
+      dotenvOnlyKeys.delete(key);
+    } else if (value !== undefined) {
+      process.env[key] = value;
+      dotenvOnlyKeys.add(key);
+    }
+  }
 }
 
 // ─── Retry Configuration ───────────────────────────────────────────────────
 
-import { getConfig } from "../config/index.ts";
+function getExplicitRetryConfig(): NonNullable<ReturnType<typeof getConfig>["retry"]> {
+  let merged: NonNullable<ReturnType<typeof getConfig>["retry"]> = {};
+  for (const source of getConfigSources()) {
+    if (source.id !== "defaults" && source.config.retry) {
+      merged = deepMerge(merged, source.config.retry);
+    }
+  }
+  return merged;
+}
 
 /**
- * Get retry configuration. Prefers the merged astra.json config
- * (see `config/`), falling back to legacy ASTRA_* env vars.
+ * Get retry configuration. Precedence:
+ * 1. Explicit astra.json config (non-defaults)
+ * 2. Legacy ASTRA_AGENT_RETRY_* env vars (~/.astra/.env or process.env)
+ * 3. Built-in DEFAULT_CONFIG defaults
  */
 export function getRetryConfig(): {
     enabled: boolean;
     maxRetries: number;
     showProgress: boolean;
 } {
-    const fromConfig = getConfig().retry?.agent;
+    const explicit = getExplicitRetryConfig().agent;
+    const defaults = getConfig().retry?.agent;
+    const envEnabled = getEnv("ASTRA_AGENT_RETRY_ENABLED");
+    const envMax = getEnv("ASTRA_AGENT_RETRY_MAX");
+    const envProgress = getEnv("ASTRA_AGENT_RETRY_PROGRESS");
+
+    const parsedMax = envMax !== undefined ? parseInt(envMax, 10) : NaN;
+
     return {
-        enabled: fromConfig?.enabled ?? getEnv("ASTRA_AGENT_RETRY_ENABLED") !== "false",
-        maxRetries: fromConfig?.maxRetries ?? parseInt(getEnv("ASTRA_AGENT_RETRY_MAX") || "3", 10),
-        showProgress: fromConfig?.showProgress ?? getEnv("ASTRA_AGENT_RETRY_PROGRESS") !== "false",
+        enabled: explicit?.enabled ?? (envEnabled !== undefined ? envEnabled !== "false" : (defaults?.enabled ?? true)),
+        maxRetries: explicit?.maxRetries ?? (!Number.isNaN(parsedMax) ? parsedMax : (defaults?.maxRetries ?? 3)),
+        showProgress: explicit?.showProgress ?? (envProgress !== undefined ? envProgress !== "false" : (defaults?.showProgress ?? true)),
     };
 }
 
 /**
- * Get multi-agent retry configuration. Prefers the merged astra.json
- * config, falling back to legacy ASTRA_MULTI_* env vars.
+ * Get multi-agent retry configuration. Precedence:
+ * 1. Explicit astra.json config (non-defaults)
+ * 2. Legacy ASTRA_MULTI_RETRY_* env vars (~/.astra/.env or process.env)
+ * 3. Built-in DEFAULT_CONFIG defaults
  */
 export function getMultiRetryConfig(): {
     enabled: boolean;
     maxRetries: number;
     backoffMultiplier: number;
 } {
-    const fromConfig = getConfig().retry?.multi;
+    const explicit = getExplicitRetryConfig().multi;
+    const defaults = getConfig().retry?.multi;
+    const envEnabled = getEnv("ASTRA_MULTI_RETRY_ENABLED");
+    const envMax = getEnv("ASTRA_MULTI_RETRY_MAX");
+    const envBackoff = getEnv("ASTRA_MULTI_RETRY_BACKOFF");
+
+    const parsedMax = envMax !== undefined ? parseInt(envMax, 10) : NaN;
+    const parsedBackoff = envBackoff !== undefined ? parseInt(envBackoff, 10) : NaN;
+
     return {
-        enabled: fromConfig?.enabled ?? getEnv("ASTRA_MULTI_RETRY_ENABLED") !== "false",
-        maxRetries: fromConfig?.maxRetries ?? parseInt(getEnv("ASTRA_MULTI_RETRY_MAX") || "2", 10),
-        backoffMultiplier: fromConfig?.backoffMultiplier ?? parseInt(getEnv("ASTRA_MULTI_RETRY_BACKOFF") || "2", 10),
+        enabled: explicit?.enabled ?? (envEnabled !== undefined ? envEnabled !== "false" : (defaults?.enabled ?? true)),
+        maxRetries: explicit?.maxRetries ?? (!Number.isNaN(parsedMax) ? parsedMax : (defaults?.maxRetries ?? 2)),
+        backoffMultiplier: explicit?.backoffMultiplier ?? (!Number.isNaN(parsedBackoff) ? parsedBackoff : (defaults?.backoffMultiplier ?? 2)),
     };
 }

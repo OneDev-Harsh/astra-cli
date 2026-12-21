@@ -15,6 +15,7 @@ import {
   parseDotEnv,
   reloadConfig,
   stripJsoncComments,
+  updateGlobalConfig,
 } from "./loader.ts";
 
 // ── Isolated config dir & workspace ────────────────────────────────────────
@@ -275,5 +276,50 @@ describe("migrateLegacyEnv", () => {
   test("reports when there is no legacy .env", () => {
     const result = migrateLegacyEnv();
     expect(result.migrated).toBe(false);
+  });
+});
+
+// ── Atomic global config update & local placeholder preservation ────────────
+
+describe("updateGlobalConfig", () => {
+  test("preserves existing keys and unexpanded {env:} placeholders on disk", () => {
+    process.env.ASTRA_LOCAL_API_KEY = "sk-local-live";
+    fs.writeFileSync(
+      path.join(CONFIG_DIR, "astra.json"),
+      JSON.stringify({
+        skillsDirs: ["/team/skills"],
+        retry: { agent: { maxRetries: 6 } },
+        profiles: {
+          "local-unsloth": {
+            provider: "unsloth",
+            model: "qwen3.5-9b",
+            apiKey: "{env:ASTRA_LOCAL_API_KEY}",
+          },
+        },
+      })
+    );
+
+    const updated = updateGlobalConfig((cfg) => {
+      cfg.activeProfile = "local-ollama";
+      cfg.provider = "ollama";
+      cfg.profiles = {
+        ...(cfg.profiles ?? {}),
+        "local-ollama": {
+          provider: "ollama",
+          baseUrl: "http://127.0.0.1:11434/v1",
+          model: "qwen3.5:9b",
+        },
+      };
+    });
+
+    const rawOnDisk = fs.readFileSync(getGlobalConfigPath(), "utf8");
+    expect(rawOnDisk).toContain("{env:ASTRA_LOCAL_API_KEY}");
+    expect(rawOnDisk).not.toContain("sk-local-live");
+    expect(updated.skillsDirs).toEqual(["/team/skills"]);
+    expect(updated.retry?.agent?.maxRetries).toBe(6);
+    expect(updated.profiles?.["local-unsloth"]?.apiKey).toBe("sk-local-live");
+    expect(updated.profiles?.["local-ollama"]?.model).toBe("qwen3.5:9b");
+
+    delete process.env.ASTRA_LOCAL_API_KEY;
   });
 });

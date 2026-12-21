@@ -2,23 +2,52 @@ import { tool } from "ai";
 import { z } from "zod";
 import Firecrawl from "@mendable/firecrawl-js";
 import type { ActionTracker } from "../agent/action-tracker";
-import { withSpinner } from "../../tui/spinner";
 import { getEnv } from "../../ai/config-loader";
+import { logAndContinue } from "../../core/logger";
 
 let client: Firecrawl | null = null;
+let lastKey: string | undefined;
 
-function getClient(): Firecrawl {
-  if (client) return client;
+function getClient(): Firecrawl | null {
   const apiKey = getEnv("FIRECRAWL_API_KEY");
-  if (!apiKey) {
-    throw new Error("FIRECRAWL_API_KEY is not set");
-  }
+  if (!apiKey) return null;
+  if (client && lastKey === apiKey) return client;
   client = new Firecrawl({ apiKey });
+  lastKey = apiKey;
   return client;
 }
 
 function clip(s: string, n = 8000): string {
   return s.length > n ? s.slice(0, n) + "\n...[truncated]" : s;
+}
+
+function htmlToPlainText(html: string): string {
+  return html
+    .replace(/<style[\s\S]*?<\/style>/gi, "")
+    .replace(/<script[\s\S]*?<\/script>/gi, "")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+async function duckDuckGoSearch(query: string, limit: number): Promise<string> {
+  const url = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
+  const res = await fetch(url, {
+    headers: { "User-Agent": "Mozilla/5.0" },
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status} from fallback search`);
+  }
+  const html = await res.text();
+  const matches = [...html.matchAll(/<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi)];
+  if (matches.length === 0) {
+    return clip(htmlToPlainText(html), 4000) || "(no result found)";
+  }
+  return matches
+    .slice(0, limit)
+    .map((m, i) => `${i + 1}. ${htmlToPlainText(m[2] ?? "(untitled)")}\n   ${m[1] ?? ""}`)
+    .join("\n\n");
 }
 
 export function createWebTools(tracker: ActionTracker) {
@@ -36,67 +65,78 @@ export function createWebTools(tracker: ActionTracker) {
           .default(5),
       }),
       execute: async ({ query, limit }) => {
-        const short =
-          query.length > 50 ? query.slice(0, 50) + "…" : query;
-        const res = await withSpinner(
-          {
-            message: `Searching the web for "${short}"…`,
-            doneMessage: "results received",
-            failMessage: "search failed",
-          },
-          () =>
-            getClient().search(query, {
+        try {
+          const fc = getClient();
+          let out: string;
+
+          if (fc) {
+            const res = await fc.search(query, {
               limit,
               sources: ["web"],
-            }),
-        );
+            });
+            const items = (res.web ?? []).slice(0, limit);
+            out =
+              items
+                .map((d, i) => {
+                  const title = "title" in d && d.title ? d.title : "(untitled)";
+                  const url = "url" in d && d.url ? d.url : "";
+                  const snip = "snippet" in d && d.snippet ? d.snippet : "";
+                  return `${i + 1}. ${title}\n   ${url}\n   ${snip}`;
+                })
+                .join("\n\n") || "(no result found)";
+          } else {
+            out = await duckDuckGoSearch(query, limit);
+          }
 
-        const items = (res.web ?? []).slice(0, limit);
+          tracker.log({
+            type: "code_analysis",
+            path: `web_search:${query}`,
+            details: { toolName: "web_search", toolResult: `${out.length} chars` },
+            status: "executed",
+          });
 
-        const out = items
-          .map((d, i) => {
-            const title =
-              "title" in d && d.title ? d.title : "(untitled)";
-            const url = "url" in d && d.url ? d.url : "";
-            const snip = "snippet" in d && d.snippet ? d.snippet : "";
-            return `${i + 1}. ${title}\n   ${url}\n   ${snip}`;
-          })
-          .join("\n\n") || "(no result found)";
-
-        tracker.log({
-          type: "code_analysis",
-          path: `web_search:${query}`,
-          details: { after: out, toolName: "web_search" },
-          status: "executed",
-        });
-
-        return clip(out);
+          return clip(out);
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          logAndContinue("web-search", error, { query });
+          return `Web search failed: ${msg}`;
+        }
       },
     }),
 
     web_crawl: tool({
-      description: "Scrape a URL into markdown text.",
+      description: "Scrape a URL into markdown or readable text.",
       inputSchema: z.object({ url: z.string().url() }),
       execute: async ({ url }) => {
-        const short =
-          url.length > 60 ? url.slice(0, 60) + "…" : url;
-        const doc = await withSpinner(
-          {
-            message: `Crawling ${short}…`,
-            doneMessage: "page scraped",
-            failMessage: "crawl failed",
-          },
-          () =>
-            getClient().scrape(url, { formats: ["markdown"] }),
-        );
-        const md = (doc as { markdown?: string }).markdown ?? "";
-        tracker.log({
-          type: "code_analysis",
-          path: `web_crawl:${url}`,
-          details: { after: clip(md), toolName: "web_crawl" },
-          status: "executed",
-        });
-        return clip(md) || "(empty)";
+        try {
+          const fc = getClient();
+          let text = "";
+
+          if (fc) {
+            const doc = await fc.scrape(url, { formats: ["markdown"] });
+            text = (doc as { markdown?: string }).markdown ?? "";
+          } else {
+            const res = await fetch(url, {
+              redirect: "follow",
+              headers: { "User-Agent": "Mozilla/5.0" },
+              signal: AbortSignal.timeout(15_000),
+            });
+            const raw = await res.text();
+            text = htmlToPlainText(raw);
+          }
+
+          tracker.log({
+            type: "code_analysis",
+            path: `web_crawl:${url}`,
+            details: { toolName: "web_crawl", toolResult: `${text.length} chars` },
+            status: "executed",
+          });
+          return clip(text) || "(empty)";
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          logAndContinue("web-crawl", error, { url });
+          return `Web crawl failed for ${url}: ${msg}`;
+        }
       },
     }),
 
@@ -104,28 +144,28 @@ export function createWebTools(tracker: ActionTracker) {
       description: "HTTP GET for a URL. Returns response body.",
       inputSchema: z.object({ url: z.string().url() }),
       execute: async ({ url }) => {
-        const short =
-          url.length > 60 ? url.slice(0, 60) + "…" : url;
-        const r = await withSpinner(
-          {
-            message: `Fetching ${short}…`,
-            doneMessage: "response received",
-            failMessage: "fetch failed",
-          },
-          () => fetch(url, { redirect: "follow" }),
-        );
-        const body = await r.text();
-        const out = clip(body, 16_000);
-        tracker.log({
-          type: "code_analysis",
-          path: `fetch:${url}`,
-          details: {
-            after: `HTTP ${r.status}\n\n${out}`,
-            toolName: "fetch_url",
-          },
-          status: "executed",
-        });
-        return `HTTP ${r.status}\n\n${out}`;
+        try {
+          const r = await fetch(url, {
+            redirect: "follow",
+            signal: AbortSignal.timeout(15_000),
+          });
+          const body = await r.text();
+          const out = clip(body, 16_000);
+          tracker.log({
+            type: "code_analysis",
+            path: `fetch:${url}`,
+            details: {
+              toolName: "fetch_url",
+              toolResult: `HTTP ${r.status} (${out.length} chars)`,
+            },
+            status: "executed",
+          });
+          return `HTTP ${r.status}\n\n${out}`;
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          logAndContinue("fetch-url", error, { url });
+          return `Fetch failed for ${url}: ${msg}`;
+        }
       },
     }),
   };

@@ -15,10 +15,9 @@ import { ToolExecutor } from "../agent/tool-executor";
 import { defaultAgentConfig, type AgentConfig as SingleAgentConfig } from "../agent/types";
 import { createAgentTools } from "../agent/agent-tools";
 import { ToolLoopAgent, stepCountIs } from "ai";
-import { getAgentModel } from "../../ai";
-import { createOpenRouter } from "@openrouter/ai-sdk-provider";
-import { getEnv, getMultiRetryConfig } from "../../ai/config-loader";
+import { getAgentModel, getMultiRetryConfig } from "../../ai";
 import { withRetry } from "../../core/retry";
+import { ProjectContextLoader } from "../../session/project-context";
 import chalk from "chalk";
 import type { LanguageModelUsage } from "../../tui/spinner";
 
@@ -79,20 +78,25 @@ function getToolDetailsString(toolName: string, input: any): string {
 /**
  * Logger utility with consistent formatting
  */
-const orchestrationLogger = {
-  info: (agentId: string, msg: string, details?: Record<string, unknown>) => {
-    const agentLabel = agentId.padEnd(20);
-    const detailsStr = details ? ` | ${JSON.stringify(details)}` : "";
-    console.log(`[${agentLabel}] ${msg}${detailsStr}`);
-  },
-  strategy: (strategy: string, msg: string) => {
-    console.log(`[STRATEGY:${strategy}] ${msg}`);
-  },
-  error: (agentId: string, msg: string, error?: Error) => {
-    const errorMsg = error ? `: ${error.message}` : "";
-    console.error(`[${agentId}] ✗ ${msg}${errorMsg}`);
-  },
-};
+function createLogger(quiet: boolean) {
+  return {
+    info: (agentId: string, msg: string, details?: Record<string, unknown>) => {
+      if (quiet) return;
+      const agentLabel = agentId.padEnd(20);
+      const detailsStr = details ? ` | ${JSON.stringify(details)}` : "";
+      console.log(`[${agentLabel}] ${msg}${detailsStr}`);
+    },
+    strategy: (strategy: string, msg: string) => {
+      if (quiet) return;
+      console.log(`[STRATEGY:${strategy}] ${msg}`);
+    },
+    error: (agentId: string, msg: string, error?: Error) => {
+      if (quiet) return;
+      const errorMsg = error ? `: ${error.message}` : "";
+      console.error(`[${agentId}] ✗ ${msg}${errorMsg}`);
+    },
+  };
+}
 
 /**
  * Main orchestrator for coordinating multiple agents.
@@ -104,19 +108,20 @@ export class MultiAgentOrchestrator {
   private state: OrchestratorState;
   private trackers: Map<string, ActionTracker> = new Map();
   private executors: Map<string, ToolExecutor> = new Map();
-  
-  // FIX: Type map 'any' to decouple tooling signatures universally
+  private logger: ReturnType<typeof createLogger>;
+
   private agents: Map<string, any> = new Map();
   private sharedTracker: ActionTracker;
   private eventListeners: OrchestratorEventListener[] = [];
 
-  constructor(workflow: MultiAgentWorkflow) {
+  constructor(workflow: MultiAgentWorkflow, options: { quiet?: boolean } = {}) {
     this.workflow = workflow;
     this.poolManager = new AgentPoolManager();
     this.messageBroker = new MessageBroker();
     this.sharedTracker = new ActionTracker();
+    this.logger = createLogger(Boolean(options.quiet));
 
-    orchestrationLogger.info(
+    this.logger.info(
       "ORCHESTRATOR",
       "Initializing",
       { workflowId: workflow.id, agents: workflow.agents.length, strategy: workflow.strategy.type },
@@ -125,7 +130,7 @@ export class MultiAgentOrchestrator {
     // Register all agents
     for (const agentConfig of workflow.agents) {
       this.poolManager.registerAgent(agentConfig);
-      orchestrationLogger.info(agentConfig.id, `Registered (${agentConfig.role})`, {
+      this.logger.info(agentConfig.id, `Registered (${agentConfig.role})`, {
         tools: agentConfig.tools.length,
         maxSteps: agentConfig.maxSteps,
         dependsOn: agentConfig.dependsOn?.join(","),
@@ -155,7 +160,7 @@ export class MultiAgentOrchestrator {
       events: [],
     };
 
-    orchestrationLogger.info("ORCHESTRATOR", "Initialization complete", {
+    this.logger.info("ORCHESTRATOR", "Initialization complete", {
       coordinator: this.state.currentCoordinator,
     });
   }
@@ -191,13 +196,8 @@ export class MultiAgentOrchestrator {
 
   private async _getModelForAgent(agentConfig: AgentConfig) {
     if (agentConfig.model) {
-      orchestrationLogger.info(agentConfig.id, `Custom model: ${agentConfig.model}`);
-      const apiKey = getEnv("OPENROUTER_API_KEY");
-      if (!apiKey) {
-        throw new Error(`OPENROUTER_API_KEY not set for agent ${agentConfig.id}`);
-      }
-      const provider = createOpenRouter({ apiKey });
-      return provider.chat(agentConfig.model);
+      this.logger.info(agentConfig.id, `Custom model: ${agentConfig.model}`);
+      return await getAgentModel(undefined, { model: agentConfig.model });
     }
     return await getAgentModel();
   }
@@ -240,7 +240,7 @@ export class MultiAgentOrchestrator {
         filtered[toolName] = (allTools as Record<string, any>)[toolName];
       }
     }
-    orchestrationLogger.info(agentConfig.id, `Filtered tools: ${Object.keys(filtered).length} available`);
+    this.logger.info(agentConfig.id, `Filtered tools: ${Object.keys(filtered).length} available`);
     return filtered;
   }
 
@@ -273,14 +273,26 @@ export class MultiAgentOrchestrator {
         config.tools.allowFileCreation = false;
         config.tools.allowFolderCreation = false;
         break;
-      case "custom":
+      case "custom": {
         const toolSet = new Set(agentConfig.tools);
         config.tools.allowFileCreation = toolSet.has("create_file") || toolSet.has("create_folder");
-        config.tools.allowFileModification = toolSet.has("modify_file") || toolSet.has("replace_in_file");
+        config.tools.allowFileModification =
+          toolSet.has("modify_file") ||
+          toolSet.has("replace_in_file") ||
+          toolSet.has("append_to_file") ||
+          toolSet.has("insert_at_line") ||
+          toolSet.has("delete_file");
         config.tools.allowFolderCreation = toolSet.has("create_folder");
         config.tools.allowShellExecution =
-          toolSet.has("run_command") || toolSet.has("run_tests") || toolSet.has("run_test_file");
+          toolSet.has("run_command") ||
+          toolSet.has("run_background_command") ||
+          toolSet.has("execute_shell") ||
+          toolSet.has("run_tests") ||
+          toolSet.has("run_test_file") ||
+          toolSet.has("lint_project") ||
+          toolSet.has("format_project");
         break;
+      }
     }
 
     const executor = new ToolExecutor(tracker, config);
@@ -288,7 +300,7 @@ export class MultiAgentOrchestrator {
   }
 
   private async _initializeAgent(agentConfig: AgentConfig) {
-    orchestrationLogger.info(agentConfig.id, "Initializing");
+    this.logger.info(agentConfig.id, "Initializing");
 
     const { tracker, executor } = this._createExecutorForAgent(agentConfig);
     this.trackers.set(agentConfig.id, tracker);
@@ -297,19 +309,24 @@ export class MultiAgentOrchestrator {
     const allTools = createAgentTools(executor);
     const tools = this._filterToolsForAgent(allTools, agentConfig);
     const model = await this._getModelForAgent(agentConfig);
+    const workspaceRoot = defaultAgentConfig().codebasePath;
+    const projectContext = ProjectContextLoader.findAndReadContext(workspaceRoot);
 
     const agent = new ToolLoopAgent({
       model,
       stopWhen: stepCountIs(agentConfig.maxSteps),
       tools,
       instructions: [
+        projectContext ? ProjectContextLoader.injectContextBlock(projectContext) : "",
         this._buildSystemPrompt(agentConfig),
-        `Workspace root: ${defaultAgentConfig().codebasePath}`,
-      ].join("\n"),
+        `Workspace root: ${workspaceRoot}`,
+      ]
+        .filter(Boolean)
+        .join("\n"),
     });
 
     this.agents.set(agentConfig.id, agent);
-    orchestrationLogger.info(agentConfig.id, "Initialized");
+    this.logger.info(agentConfig.id, "Initialized");
     return executor;
   }
 
@@ -345,13 +362,14 @@ export class MultiAgentOrchestrator {
 
   async execute(): Promise<OrchestratorState> {
     this.state.status = "running";
+    this.state.startTime = new Date();
     this._emitEvent({
       type: "workflow:start",
-      timestamp: new Date(),
+      timestamp: this.state.startTime,
       payload: { strategy: this.workflow.strategy.type },
     });
 
-    orchestrationLogger.strategy(this.workflow.strategy.type, "Starting execution");
+    this.logger.strategy(this.workflow.strategy.type, "Starting execution");
 
     try {
       switch (this.workflow.strategy.type) {
@@ -372,32 +390,50 @@ export class MultiAgentOrchestrator {
           break;
       }
 
-      this.state.status = "completed";
-      this._emitEvent({
-        type: "workflow:complete",
-        timestamp: new Date(),
-        payload: { duration: this.state.endTime?.getTime()! - this.state.startTime.getTime() },
-      });
+      this.state.endTime = new Date();
+      const duration = this.state.endTime.getTime() - this.state.startTime.getTime();
+      const hasFailures =
+        this.poolManager.hasFailedAgents() ||
+        this.state.timeline.some((r) => !r.success);
 
-      orchestrationLogger.strategy(this.workflow.strategy.type, "Completed successfully");
+      if (hasFailures && this.workflow.strategy.config.failureMode === "fail-at-end") {
+        this.state.status = "failed";
+        this._emitEvent({
+          type: "workflow:failed",
+          timestamp: this.state.endTime,
+          payload: {
+            duration,
+            error: `${this.state.sharedContext.metadata.failedTasks.length} agent task(s) failed`,
+          },
+        });
+        this.logger.error("ORCHESTRATOR", "Execution completed with failures (fail-at-end)");
+      } else {
+        this.state.status = "completed";
+        this._emitEvent({
+          type: "workflow:complete",
+          timestamp: this.state.endTime,
+          payload: { duration },
+        });
+        this.logger.strategy(this.workflow.strategy.type, "Completed successfully");
+      }
     } catch (error) {
+      this.state.endTime = new Date();
       this.state.status = "failed";
       this._emitEvent({
         type: "workflow:failed",
-        timestamp: new Date(),
+        timestamp: this.state.endTime,
         payload: { error: error instanceof Error ? error.message : String(error) },
       });
 
-      orchestrationLogger.error("ORCHESTRATOR", "Execution failed", error instanceof Error ? error : undefined);
+      this.logger.error("ORCHESTRATOR", "Execution failed", error instanceof Error ? error : undefined);
     }
 
-    this.state.endTime = new Date();
     return this.state;
   }
 
   private async _executeAgent(agentConfig: AgentConfig): Promise<AgentExecutionResult> {
     const startMs = Date.now();
-    orchestrationLogger.info(agentConfig.id, "Starting execution");
+    this.logger.info(agentConfig.id, "Starting execution");
     this.poolManager.activateAgent(agentConfig.id);
 
     this._emitEvent({
@@ -406,10 +442,9 @@ export class MultiAgentOrchestrator {
       agentId: agentConfig.id,
     });
 
-    const executor = await this._initializeAgent(agentConfig);
+    await this._initializeAgent(agentConfig);
     const agent = this.agents.get(agentConfig.id)!;
     const agentInstance = this.poolManager.getAgent(agentConfig.id)!;
-    const tracker = this.trackers.get(agentConfig.id)!;
     const executedTools: string[] = [];
     const messagesSent: AgentMessage[] = [];
 
@@ -424,18 +459,17 @@ export class MultiAgentOrchestrator {
 
     try {
       const prompt = this._buildAgentPrompt(agentConfig);
-      orchestrationLogger.info(agentConfig.id, "Generating model response");
+      this.logger.info(agentConfig.id, "Generating model response");
 
-      const stepTimingState = { 
+      const stepTimingState = {
         lastStepTimestamp: Date.now(),
-        repeatedCallsCount: new Map<string, number>()
+        repeatedCallsCount: new Map<string, number>(),
       };
 
-      // FIX: Replace agent.generate() with agent.stream() & for await chunk loop
       const { result, stats } = await withRetry(
         async () => {
-          stepTimingState.lastStepTimestamp = Date.now(); 
-          
+          stepTimingState.lastStepTimestamp = Date.now();
+
           const streamResult = await agent.stream({
             prompt,
             onStepFinish: ({ toolCalls, usage }: { toolCalls: any[]; usage?: any }) => {
@@ -452,7 +486,7 @@ export class MultiAgentOrchestrator {
                 this._emitEvent({
                   type: "usage_updated",
                   timestamp: new Date(),
-                  payload: { usage: stepMetrics }
+                  payload: { usage: stepMetrics },
                 });
               }
 
@@ -469,18 +503,19 @@ export class MultiAgentOrchestrator {
                       timestamp: new Date(),
                       payload: {
                         agentId: agentConfig.id,
-                        toolName: toolName,
-                        logLine: `  ${chalk.red("⚠️")} [${chalk.magenta(agentConfig.id)}] ${chalk.red.bold("POTENTIAL LOOP DETECTED:")} ` +
-                                 `Called ${chalk.cyan.bold(toolName)} with identical arguments ${chalk.yellow(`${count} times`)}.`
-                      }
+                        toolName,
+                        logLine:
+                          `  ${chalk.red("⚠️")} [${chalk.magenta(agentConfig.id)}] ${chalk.red.bold("POTENTIAL LOOP DETECTED:")} ` +
+                          `Called ${chalk.cyan.bold(toolName)} with identical arguments ${chalk.yellow(`${count} times`)}.`,
+                      },
                     });
                   }
 
                   if (!executedTools.includes(toolName)) {
                     executedTools.push(toolName);
-                    orchestrationLogger.info(agentConfig.id, `Executed tool: ${toolName}`);
+                    this.logger.info(agentConfig.id, `Executed tool: ${toolName}`);
                   }
-                  
+
                   const detailedInfo = getToolDetailsString(toolName, tc.input);
                   const separator = detailedInfo ? " — " : "";
 
@@ -489,11 +524,12 @@ export class MultiAgentOrchestrator {
                     timestamp: new Date(),
                     payload: {
                       agentId: agentConfig.id,
-                      toolName: toolName,
-                      logLine: `  ${chalk.blue("➔")} [${chalk.magenta(agentConfig.id)}] ${chalk.dim("Executed:")} ` +
-                               `${chalk.cyan.bold(toolName)}${separator}${detailedInfo} ` +
-                               `${chalk.gray(`(${elapsedSeconds}s · ↑${inT} ↓${outT} tokens)`)}`
-                    }
+                      toolName,
+                      logLine:
+                        `  ${chalk.blue("➔")} [${chalk.magenta(agentConfig.id)}] ${chalk.dim("Executed:")} ` +
+                        `${chalk.cyan.bold(toolName)}${separator}${detailedInfo} ` +
+                        `${chalk.gray(`(${elapsedSeconds}s · ↑${inT} ↓${outT} tokens)`)}`,
+                    },
                   });
                 }
               }
@@ -501,25 +537,23 @@ export class MultiAgentOrchestrator {
             },
           });
 
-          // Process the text chunk stream dynamically
           let accumulated = "";
           let firstChunk = true;
           for await (const chunk of streamResult.textStream) {
             if (firstChunk) {
-              this._emitEvent({ 
-                type: "agent:stream_start", 
-                timestamp: new Date(), 
-                agentId: agentConfig.id 
+              this._emitEvent({
+                type: "agent:stream_start",
+                timestamp: new Date(),
+                agentId: agentConfig.id,
               });
               firstChunk = false;
             }
             accumulated += chunk;
-            
-            // Broadcast chunk metrics natively so the UI spinner pulsing triggers
-            this._emitEvent({ 
-              type: "agent:chunk", 
-              timestamp: new Date(), 
-              agentId: agentConfig.id 
+
+            this._emitEvent({
+              type: "agent:chunk",
+              timestamp: new Date(),
+              agentId: agentConfig.id,
             });
           }
 
@@ -533,7 +567,8 @@ export class MultiAgentOrchestrator {
           jitter: true,
           maxJitterMs: 1000,
           onRetry: (attempt, error, delayMs) => {
-            orchestrationLogger.info(
+            agentInstance.context.metadata.retryCount = attempt;
+            this.logger.info(
               agentConfig.id,
               `Retry ${attempt}/${effectiveMaxRetries} after ${error.category} error, waiting ${Math.round(delayMs / 1000)}s`,
             );
@@ -545,7 +580,7 @@ export class MultiAgentOrchestrator {
             });
           },
           onExhausted: (error, totalAttempts) => {
-            orchestrationLogger.error(
+            this.logger.error(
               agentConfig.id,
               `All ${totalAttempts} attempts failed (${error.category})`,
             );
@@ -576,7 +611,7 @@ export class MultiAgentOrchestrator {
         payload: { duration: durationMs, steps: agentInstance.context.metadata.currentStep },
       });
 
-      orchestrationLogger.info(agentConfig.id, "Execution completed", {
+      this.logger.info(agentConfig.id, "Execution completed", {
         tools: executedTools.length,
         durationMs,
         attempts: stats.totalAttempts,
@@ -593,7 +628,7 @@ export class MultiAgentOrchestrator {
         payload: { error: error instanceof Error ? error.message : String(error) },
       });
 
-      orchestrationLogger.error(
+      this.logger.error(
         agentConfig.id,
         "Execution failed (all retries exhausted)",
         error instanceof Error ? error : new Error(String(error)),
@@ -614,8 +649,66 @@ export class MultiAgentOrchestrator {
     }
   }
 
+  private async _executeAgentWithTimeout(
+    agentConfig: AgentConfig,
+    fallbackTimeoutMs?: number,
+  ): Promise<AgentExecutionResult> {
+    const effectiveTimeout = agentConfig.timeoutMs ?? fallbackTimeoutMs;
+    if (!effectiveTimeout || effectiveTimeout <= 0) {
+      return this._executeAgent(agentConfig);
+    }
+
+    const startMs = Date.now();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    try {
+      return await Promise.race([
+        this._executeAgent(agentConfig),
+        new Promise<AgentExecutionResult>((resolve) => {
+          timer = setTimeout(() => {
+            this.logger.error(agentConfig.id, `Timeout after ${effectiveTimeout}ms`);
+            this.poolManager.markAgentFailed(agentConfig.id);
+            this._emitEvent({
+              type: "agent:timeout",
+              timestamp: new Date(),
+              agentId: agentConfig.id,
+              payload: { timeoutMs: effectiveTimeout },
+            });
+            const inst = this.poolManager.getAgent(agentConfig.id);
+            resolve({
+              agentId: agentConfig.id,
+              success: false,
+              output: "",
+              executedTools: [],
+              messagesReceived: [],
+              messagesSent: [],
+              context: inst?.context ?? {
+                goal: this.workflow.goal,
+                conversationHistory: [],
+                sharedState: new Map(),
+                metadata: {
+                  startTime: new Date(startMs),
+                  currentStep: 0,
+                  completedTasks: [],
+                  failedTasks: [],
+                  retryCount: 0,
+                },
+              },
+              error: new Error(`Timeout after ${effectiveTimeout}ms`),
+              durationMs: Date.now() - startMs,
+              attemptNumber: 1,
+            });
+          }, effectiveTimeout);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   private async _executeAgentWithMessaging(agentConfig: AgentConfig): Promise<AgentExecutionResult> {
-    const result = await this._executeAgent(agentConfig);
+    const result = await this._executeAgentWithTimeout(agentConfig, this.workflow.strategy.config.timeout);
 
     if (result.success) {
       const msg = this.messageBroker.broadcast({
@@ -625,26 +718,26 @@ export class MultiAgentOrchestrator {
         requiresResponse: false,
       });
       this.state.sharedContext.conversationHistory.push(msg);
-      orchestrationLogger.info(agentConfig.id, `Broadcast to ${this.workflow.agents.length - 1} agents`);
+      this.logger.info(agentConfig.id, `Broadcast to ${this.workflow.agents.length - 1} agents`);
     }
 
     return result;
   }
 
   private async _executeSequential(): Promise<void> {
-    orchestrationLogger.strategy("sequential", `Executing ${this.workflow.agents.length} agents`);
+    this.logger.strategy("sequential", `Executing ${this.workflow.agents.length} agents`);
 
     for (let i = 0; i < this.workflow.agents.length; i++) {
       const agentConfig = this.workflow.agents[i]!;
-      orchestrationLogger.strategy("sequential", `[${i + 1}/${this.workflow.agents.length}] ${agentConfig.id}`);
+      this.logger.strategy("sequential", `[${i + 1}/${this.workflow.agents.length}] ${agentConfig.id}`);
 
-      const result = await this._executeAgent(agentConfig);
+      const result = await this._executeAgentWithTimeout(agentConfig, this.workflow.strategy.config.timeout);
       this.state.timeline.push(result);
 
       if (result.success) {
         this._updateSharedContext(agentConfig, result);
       } else {
-        this._handleAgentFailure(agentConfig, result);
+        await this._handleAgentFailure(agentConfig, result);
       }
     }
   }
@@ -653,38 +746,49 @@ export class MultiAgentOrchestrator {
     const maxConcurrent = this.workflow.strategy.config.maxConcurrentAgents || this.workflow.agents.length;
     const timeout = this.workflow.strategy.config.timeout || 30_000;
 
-    orchestrationLogger.strategy("parallel", `maxConcurrent=${maxConcurrent}, timeout=${timeout}ms`);
-
-    const executeWithTimeout = async (agentConfig: AgentConfig) => {
-      return Promise.race([
-        this._executeAgent(agentConfig),
-        new Promise<AgentExecutionResult>((_, reject) =>
-          setTimeout(() => {
-            orchestrationLogger.error(agentConfig.id, `Timeout after ${timeout}ms`);
-            reject(new Error(`Timeout after ${timeout}ms`));
-          }, timeout),
-        ),
-      ]);
-    };
+    this.logger.strategy("parallel", `maxConcurrent=${maxConcurrent}, timeout=${timeout}ms`);
 
     for (let i = 0; i < this.workflow.agents.length; i += maxConcurrent) {
       const batch = this.workflow.agents.slice(i, i + maxConcurrent);
       const batchNum = Math.floor(i / maxConcurrent) + 1;
       const totalBatches = Math.ceil(this.workflow.agents.length / maxConcurrent);
 
-      orchestrationLogger.strategy("parallel", `Batch ${batchNum}/${totalBatches} (${batch.length} agents)`);
+      this.logger.strategy("parallel", `Batch ${batchNum}/${totalBatches} (${batch.length} agents)`);
 
-      try {
-        const results = await Promise.all(batch.map(executeWithTimeout));
-        for (const result of results) {
+      const settled = await Promise.allSettled(
+        batch.map((cfg) => this._executeAgentWithTimeout(cfg, timeout)),
+      );
+
+      for (let idx = 0; idx < settled.length; idx++) {
+        const entry = settled[idx]!;
+        const cfg = batch[idx]!;
+
+        if (entry.status === "fulfilled") {
+          const result = entry.value;
           this.state.timeline.push(result);
-          const agent = this.workflow.agents.find((a) => a.id === result.agentId);
-          if (result.success && agent) {
-            this._updateSharedContext(agent, result);
+          if (result.success) {
+            this._updateSharedContext(cfg, result);
+          } else {
+            await this._handleAgentFailure(cfg, result);
           }
+        } else {
+          const err = entry.reason instanceof Error ? entry.reason : new Error(String(entry.reason));
+          const inst = this.poolManager.getAgent(cfg.id);
+          const failResult: AgentExecutionResult = {
+            agentId: cfg.id,
+            success: false,
+            output: "",
+            executedTools: [],
+            messagesReceived: [],
+            messagesSent: [],
+            context: inst?.context ?? this.state.sharedContext,
+            error: err,
+            durationMs: 0,
+            attemptNumber: 1,
+          };
+          this.state.timeline.push(failResult);
+          await this._handleAgentFailure(cfg, failResult);
         }
-      } catch (error) {
-        orchestrationLogger.error("ORCHESTRATOR", "Batch execution error", error instanceof Error ? error : undefined);
       }
     }
   }
@@ -694,55 +798,62 @@ export class MultiAgentOrchestrator {
     const coordinator = this.workflow.agents.find((a) => a.id === coordinatorId);
 
     if (!coordinator) {
-      orchestrationLogger.error("ORCHESTRATOR", "Coordinator not found");
-      return;
+      this.logger.error("ORCHESTRATOR", "Coordinator not found");
+      throw new Error("Coordinator agent not found in workflow.");
     }
 
-    orchestrationLogger.strategy("hierarchical", `Coordinator: ${coordinatorId}`);
+    this.logger.strategy("hierarchical", `Coordinator: ${coordinatorId}`);
 
-    const coordinationResult = await this._executeAgent(coordinator);
+    const coordinationResult = await this._executeAgentWithTimeout(coordinator, this.workflow.strategy.config.timeout);
     this.state.timeline.push(coordinationResult);
     if (coordinationResult.success) {
       this._updateSharedContext(coordinator, coordinationResult);
+    } else {
+      await this._handleAgentFailure(coordinator, coordinationResult);
     }
 
     const specialists = this.workflow.agents.filter((a) => a.id !== coordinatorId);
-    orchestrationLogger.strategy("hierarchical", `Executing ${specialists.length} specialists`);
+    this.logger.strategy("hierarchical", `Executing ${specialists.length} specialists`);
 
     for (const specialist of specialists) {
-      const result = await this._executeAgent(specialist);
+      const result = await this._executeAgentWithTimeout(specialist, this.workflow.strategy.config.timeout);
       this.state.timeline.push(result);
       if (result.success) {
         this._updateSharedContext(specialist, result);
+      } else {
+        await this._handleAgentFailure(specialist, result);
       }
     }
   }
 
   private async _executeCollaborative(): Promise<void> {
-    orchestrationLogger.strategy("collaborative", `Setting up ${this.workflow.agents.length} agents`);
+    this.logger.strategy("collaborative", `Setting up ${this.workflow.agents.length} agents`);
 
     for (const agentConfig of this.workflow.agents) {
       this.messageBroker.subscribe(agentConfig.id, (message) => {
         this.poolManager.queueMessageFor(agentConfig.id, message);
-        orchestrationLogger.info(agentConfig.id, `Message queued from ${message.fromAgentId}`);
+        this.logger.info(agentConfig.id, `Message queued from ${message.fromAgentId}`);
       });
     }
 
     for (let turn = 0; turn < this.workflow.agents.length; turn++) {
       const agentConfig = this.workflow.agents[turn]!;
-      orchestrationLogger.strategy("collaborative", `Turn ${turn + 1}: ${agentConfig.id}`);
+      this.logger.strategy("collaborative", `Turn ${turn + 1}: ${agentConfig.id}`);
 
       const result = await this._executeAgentWithMessaging(agentConfig);
       this.state.timeline.push(result);
       if (result.success) {
         this._updateSharedContext(agentConfig, result);
+      } else {
+        await this._handleAgentFailure(agentConfig, result);
       }
     }
   }
 
   private async _executeDAG(): Promise<void> {
-    orchestrationLogger.strategy("dag", "Executing with dependency-aware scheduling");
+    this.logger.strategy("dag", "Executing with dependency-aware scheduling");
     const maxConcurrent = this.workflow.strategy.config.maxConcurrentAgents || 4;
+    const defaultTimeout = this.workflow.strategy.config.timeout;
 
     const pending = new Set(this.workflow.agents.map((a) => a.id));
     const running = new Set<string>();
@@ -762,7 +873,7 @@ export class MultiAgentOrchestrator {
       if (batch.length === 0) {
         if (pending.size > 0) {
           const blocked = Array.from(pending);
-          orchestrationLogger.error(
+          this.logger.error(
             "ORCHESTRATOR",
             `Deadlock: marking ${blocked.length} blocked agents as skipped`,
           );
@@ -802,10 +913,10 @@ export class MultiAgentOrchestrator {
         break;
       }
 
-      orchestrationLogger.strategy("dag", `Executing batch: ${batch.join(", ")}`);
+      this.logger.strategy("dag", `Executing batch: ${batch.join(", ")}`);
       const promises = batch.map((id) => {
         const cfg = this.workflow.agents.find((a) => a.id === id)!;
-        return this._executeAgent(cfg);
+        return this._executeAgentWithTimeout(cfg, defaultTimeout);
       });
 
       const results = await Promise.allSettled(promises);
@@ -847,26 +958,6 @@ export class MultiAgentOrchestrator {
     result: AgentExecutionResult,
   ): Promise<void> {
     const failureMode = this.workflow.strategy.config.failureMode ?? "fail-fast";
-    const maxRetries = this.workflow.strategy.config.maxRetries ?? 1;
-    const shouldRetry =
-      this.workflow.strategy.config.retryOnFailure &&
-      result.context.metadata.retryCount < maxRetries;
-
-    if (shouldRetry) {
-      this.poolManager.markAgentRetrying(agentConfig.id);
-      this._emitEvent({
-        type: "agent:retry",
-        timestamp: new Date(),
-        agentId: agentConfig.id,
-        payload: { attempt: 1 + result.context.metadata.retryCount },
-      });
-
-      orchestrationLogger.info(
-        agentConfig.id,
-        `Retry ${1 + result.context.metadata.retryCount}/${maxRetries}`,
-      );
-      return;
-    }
 
     this.poolManager.markAgentFailed(agentConfig.id);
     this.state.sharedContext.metadata.failedTasks.push(
@@ -879,7 +970,7 @@ export class MultiAgentOrchestrator {
 
     for (const depId of dependentIds) {
       const depAgent = this.poolManager.getAgent(depId);
-      if (depAgent && (depAgent.status === "pending")) {
+      if (depAgent && depAgent.status === "pending") {
         this.poolManager.markAgentSkipped(depId);
         this.state.sharedContext.metadata.failedTasks.push(
           `${depId}: skipped (dependency ${agentConfig.id} failed)`,
@@ -905,11 +996,6 @@ export class MultiAgentOrchestrator {
           agentId: depId,
           payload: { reason: `dependency_${agentConfig.id}_failed` },
         });
-
-        const depAgentConfig = this.workflow.agents.find((a) => a.id === depId);
-        if (depAgentConfig) {
-          await this._handleAgentFailure(depAgentConfig, skipResult);
-        }
       }
     }
 

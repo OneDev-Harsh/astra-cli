@@ -9,10 +9,18 @@ import { runMultiAgentMode } from "./multi/orchestrator";
 import { withSpinner } from "../tui/spinner";
 import { beginSession, endSession } from "../session";
 import { ActionTracker } from "./agent/action-tracker";
+import { isBrowserAutomationRequest } from "./stream-helpers.ts";
 
 // Speed optimization: Local fast-path keyword evaluation rules
 function getFastPathIntent(goal: string): "agent" | "ask" | "plan" | "multi" | null {
     const clean = goal.toLowerCase().trim();
+
+    if (
+        isBrowserAutomationRequest(goal) &&
+        !/^(what\s+(?:is|are)|how\s+(?:do|does)|explain|why\b)/i.test(clean)
+    ) {
+        return "agent";
+    }
 
     // Explicit ask indicators (questions, descriptions, explanations)
     if (/^(what|how|why|explain|tell me|who|where|is there|can you explain)/i.test(clean)) return "ask";
@@ -84,9 +92,13 @@ export async function runAutoMode(preCapturedGoal?: string) {
                         ].join("\n"),
                     } as any); // Cast as any to bypass the overly strict CallSettings type definition
 
-                    const word = result.text.trim().toLowerCase();
-                    if (["ask", "plan", "multi", "agent"].includes(word)) {
-                        return word as "agent" | "ask" | "plan" | "multi";
+                    const rawWord = result.text.trim().toLowerCase();
+                    if (["ask", "plan", "multi", "agent"].includes(rawWord)) {
+                        return rawWord as "agent" | "ask" | "plan" | "multi";
+                    }
+                    const tokenMatch = rawWord.match(/\b(ask|plan|multi|agent)\b/);
+                    if (tokenMatch) {
+                        return tokenMatch[1] as "agent" | "ask" | "plan" | "multi";
                     }
                     return "agent";
                 }

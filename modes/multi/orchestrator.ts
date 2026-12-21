@@ -17,7 +17,10 @@ import { composeBeforeAfter, formatPatch } from "../agent/diff-view";
 import { renderTerminalMarkdown } from "../../tui/terminal-md";
 import { withSpinner } from "../../tui/spinner";
 import type { ActionLog } from "../agent/types";
+import type { ActionTracker } from "../agent/action-tracker";
 import { logAndContinue } from "../../core/logger";
+import { beginSession, endMultiSession, flushSessionStore } from "../../session";
+import { McpProxyManager } from "../mcp/manager";
 
 interface ReviewGroup {
   label: string;
@@ -148,20 +151,27 @@ export async function runMultiAgentMode(preCapturedGoal?: string): Promise<void>
       }
     }
 
-    if (!workflow && config.decisionType === "custom" && Array.isArray(config.agents)) {
-      decisionSpinner.stop(`🛠️ AI created bespoke customized workspace swarm [Strategy: ${config.strategy.toUpperCase()}]`);
+    if (!workflow && config.decisionType === "custom" && Array.isArray(config.agents) && config.agents.length > 0) {
+      const strategyRaw = typeof config.strategy === "string" ? config.strategy.toLowerCase() : "sequential";
+      const strategy = ["sequential", "parallel", "hierarchical", "collaborative"].includes(strategyRaw)
+        ? strategyRaw
+        : "sequential";
+      decisionSpinner.stop(`🛠️ AI created bespoke customized workspace swarm [Strategy: ${strategy.toUpperCase()}]`);
       const builder = new WorkflowBuilder(`wf_custom_ai_${timestamp}`, finalGoal);
 
-      for (const a of config.agents) {
-        if (a.role === "researcher") builder.addResearcher(a.name, a.name, a.description);
-        else if (a.role === "implementer") builder.addImplementer(a.name, a.name, a.description);
-        else if (a.role === "reviewer") builder.addReviewer(a.name, a.name, a.description);
-        else builder.addCoordinator(a.name, a.name, a.description);
+      for (const [idx, a] of config.agents.entries()) {
+        const name = (typeof a?.name === "string" && a.name.trim()) ? a.name.trim() : `agent_${idx + 1}`;
+        const id = name.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "") || `agent_${idx + 1}`;
+        const desc = (typeof a?.description === "string" && a.description.trim()) ? a.description.trim() : finalGoal;
+        if (a?.role === "researcher") builder.addResearcher(id, name, desc);
+        else if (a?.role === "implementer") builder.addImplementer(id, name, desc);
+        else if (a?.role === "reviewer") builder.addReviewer(id, name, desc);
+        else builder.addCoordinator(id, name, desc);
       }
 
-      if (config.strategy === "parallel") builder.withParallelStrategy(3, 45000);
-      else if (config.strategy === "hierarchical") builder.withHierarchicalStrategy();
-      else if (config.strategy === "collaborative") builder.withCollaborativeStrategy(60000);
+      if (strategy === "parallel") builder.withParallelStrategy(3, 45000);
+      else if (strategy === "hierarchical") builder.withHierarchicalStrategy();
+      else if (strategy === "collaborative") builder.withCollaborativeStrategy(60000);
       else builder.withSequentialStrategy();
 
       builder.withRetryOnFailure(1);
@@ -200,48 +210,67 @@ export async function runMultiAgentMode(preCapturedGoal?: string): Promise<void>
   }
 
   // 5. Standard Core Operational Orchestrator Lifecycle Loop Execution
-  const orchestrator = new MultiAgentOrchestrator(workflow);
+  const { entry: sessionEntry } = beginSession({
+    workspacePath: process.cwd(),
+    mode: "multi",
+    goal: finalGoal,
+  });
 
-  // Map orchestrator events back to the UI engine context dynamically
-  await withSpinner(
-    {
-      message: "Orchestrating system agents pipeline execution...",
-      doneMessage: "workflow steps completed successfully",
-      failMessage: "workflow processing routine encountered a bottleneck",
-    },
-    async (ctx) => {
-      // FIX: Added stream intercepts alongside tool execution events
-      const unsubscribe = orchestrator.onEvent((event: any) => {
-        if (event.type === "agent:start") {
-          ctx.updateMessage(`Agent [${chalk.magenta(event.agentId || event.payload?.agentId)}] active...`);
-        } else if (event.type === "agent:stream_start") {
-          ctx.updateMessage(`Agent [${chalk.magenta(event.agentId)}] synthesizing...`);
-        } else if (event.type === "agent:chunk") {
-          ctx.incrementOutputChunk(); // Forces the pulsing 🟢 arrow to light up
-        } else if (event.type === "tool_executed" && event.payload?.logLine) {
-          ctx.logStep(event.payload.logLine);
-        } else if (event.type === "usage_updated" && event.payload?.usage) {
-          ctx.updateTokens(event.payload.usage);
-        } else if (event.type === "agent:complete") {
-          ctx.logStep(`  ${chalk.green("✔")} [${chalk.magenta(event.agentId)}] task resolved successfully.`);
-        } else if (event.type === "agent:failed") {
-          ctx.logStep(`  ${chalk.red("✘")} [${chalk.magenta(event.agentId)}] step faulted.`);
-          logAndContinue("multi-agent", new Error(`Agent ${event.agentId} failed`), {
-            phase: "agent-execution",
-            agentId: event.agentId,
-          });
+  const orchestrator = new MultiAgentOrchestrator(workflow, { quiet: true });
+
+  try {
+    await withSpinner(
+      {
+        message: "Orchestrating system agents pipeline execution...",
+        doneMessage: "workflow steps completed successfully",
+        failMessage: "workflow processing routine encountered a bottleneck",
+      },
+      async (ctx) => {
+        const unsubscribe = orchestrator.onEvent((event: any) => {
+          if (event.type === "agent:start") {
+            ctx.updateMessage(`Agent [${chalk.magenta(event.agentId || event.payload?.agentId)}] active...`);
+          } else if (event.type === "agent:stream_start") {
+            ctx.updateMessage(`Agent [${chalk.magenta(event.agentId)}] synthesizing...`);
+          } else if (event.type === "agent:chunk") {
+            ctx.incrementOutputChunk();
+          } else if (event.type === "tool_executed" && event.payload?.logLine) {
+            ctx.logStep(event.payload.logLine);
+          } else if (event.type === "usage_updated" && event.payload?.usage) {
+            ctx.updateTokens(event.payload.usage);
+          } else if (event.type === "agent:complete") {
+            ctx.logStep(`  ${chalk.green("✔")} [${chalk.magenta(event.agentId)}] task resolved successfully.`);
+          } else if (event.type === "agent:failed" || event.type === "agent:timeout") {
+            ctx.logStep(`  ${chalk.red("✘")} [${chalk.magenta(event.agentId)}] step faulted.`);
+            logAndContinue("multi-agent", new Error(`Agent ${event.agentId} failed`), {
+              phase: "agent-execution",
+              agentId: event.agentId,
+            });
+          }
+        });
+
+        try {
+          return await orchestrator.execute();
+        } finally {
+          unsubscribe();
         }
-      });
+      },
+    );
 
-      const res = await orchestrator.execute();
-      unsubscribe();
-      return res;
+    // 6. Print Summary Metric Sheets & Route Approval
+    displayExecutionResults(orchestrator);
+    await runMultiAgentApprovalFlow(orchestrator);
+
+    const sessionPayload = new Map<string, { tracker: ActionTracker; response: string }>();
+    const timeline = orchestrator.getTimeline();
+    for (const [agentId, tracker] of orchestrator.getAllTrackers()) {
+      const output = timeline.find((r) => r.agentId === agentId)?.output ?? "";
+      sessionPayload.set(agentId, { tracker, response: output });
     }
-  );
-
-  // 6. Print Summary Metric Sheets & Route Approval
-  displayExecutionResults(orchestrator);
-  await runMultiAgentApprovalFlow(orchestrator);
+    await endMultiSession(sessionEntry.id, sessionPayload);
+  } finally {
+    await McpProxyManager.getInstance().shutdown();
+    flushSessionStore();
+  }
 }
 
 // ─── Native Selector Methods (Preserved for standard fallback uses) ────────

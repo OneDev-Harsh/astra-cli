@@ -49,18 +49,74 @@ describe("CLI exit / event loop cleanup", () => {
                 await McpProxyManager.getInstance().shutdown();
                 flushSessionStore();
             `;
+            const start = Date.now();
             const result = spawnSync("bun", ["-e", script], {
                 cwd: path.resolve(import.meta.dir, "../.."),
                 env: { ...process.env, HOME: tmpHome, USERPROFILE: tmpHome },
                 timeout: 5000,
                 encoding: "utf8",
             });
+            const elapsedMs = Date.now() - start;
             expect(result.error).toBeUndefined();
             expect(result.status).toBe(0);
+            expect(elapsedMs).toBeLessThan(2000);
             expect(result.stdout).toContain("No staged file, folder or shell changes to review.");
             expect(result.stdout).not.toContain("Press 'CTRL+C' to exit");
         } finally {
             fs.rmSync(tmpHome, { recursive: true, force: true });
         }
     });
+
+    test("connects to real stdio MCP server, assembles tools with inputSchema, executes, and shuts down cleanly", async () => {
+        const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "astra-mcp-e2e-"));
+        const prevConfigDir = process.env.ASTRA_CONFIG_DIR;
+        process.env.ASTRA_CONFIG_DIR = path.join(tmpHome, ".astra");
+
+        const { McpProxyManager } = await import("./manager");
+        McpProxyManager.resetInstance();
+
+        const serverInline = `
+            import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+            import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+            import { z } from "zod";
+
+            const server = new McpServer({ name: "mock-echo", version: "1.0.0" });
+            server.tool("echo_upper", "Uppercase a string", { text: z.string() }, async ({ text }) => ({
+                content: [{ type: "text", text: text.toUpperCase() }],
+            }));
+
+            const transport = new StdioServerTransport();
+            await server.connect(transport);
+        `;
+
+        const mgr = McpProxyManager.getInstance();
+        try {
+            const regMsg = await mgr.addServer("mock", {
+                command: "bun",
+                args: ["-e", serverInline],
+            });
+            expect(regMsg).toContain("Successfully registered");
+
+            const assembled = await mgr.getAssembledTools();
+            const echoTool = assembled["mock__echo_upper"];
+            expect(echoTool).toBeDefined();
+            expect(echoTool.inputSchema).toBeDefined();
+            expect(typeof echoTool.execute).toBe("function");
+
+            const res1 = await echoTool.execute({ text: "hello astra" });
+            expect(res1.content[0].text).toBe("HELLO ASTRA");
+
+            const res2 = await mgr.executeTool("mock", "echo_upper", { text: "direct call" });
+            expect(res2.content[0].text).toBe("DIRECT CALL");
+
+            const servers = mgr.listServers();
+            expect(servers[0]?.executionCount).toBe(2);
+        } finally {
+            await mgr.shutdown();
+            McpProxyManager.resetInstance();
+            if (prevConfigDir === undefined) delete process.env.ASTRA_CONFIG_DIR;
+            else process.env.ASTRA_CONFIG_DIR = prevConfigDir;
+            fs.rmSync(tmpHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+        }
+    }, 15000);
 });
