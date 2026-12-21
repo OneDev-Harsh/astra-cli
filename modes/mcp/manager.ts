@@ -377,6 +377,8 @@ export class McpProxyManager {
                 }
             }
         }, 60000);
+        // Never keep the CLI process hanging on background health-check ticks
+        this.healthCheckInterval.unref?.();
     }
 
     public async shutdown() {

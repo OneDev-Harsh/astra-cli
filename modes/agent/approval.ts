@@ -4,6 +4,7 @@ import {select, isCancel} from '@clack/prompts'
 import type { ActionLog } from "./types";
 import { composeBeforeAfter, formatPatch } from "./diff-view";
 import { renderTerminalMarkdown } from "../../tui/terminal-md";
+import { withSpinnerPaused } from "../../tui/spinner";
 
 interface ReviewGroup{
     label:string;
@@ -84,6 +85,7 @@ export async function runApprovalFlow(
     tracker: ActionTracker,
     options: ApprovalFlowOptions = {},
 ):Promise<boolean>{
+    return withSpinnerPaused(async () => {
     const pathSet = options.paths ? new Set(options.paths) : null
     const pending = pathSet
         ? tracker.getPendingMutations().filter((a) => pathSet.has(a.path))
@@ -92,7 +94,6 @@ export async function runApprovalFlow(
     // No changes to review
     if(pending.length === 0){
         console.log(chalk.dim('\nNo staged file, folder or shell changes to review.\n'))
-        console.log(chalk.dim(`Press 'CTRL+C' to exit or run another command.\n`));
         return false  // ✓ Correct: nothing to approve
     }
 
@@ -182,4 +183,5 @@ export async function runApprovalFlow(
     return pending.some((a) =>
         tracker.getActions().some((x) => x.id === a.id && x.status === "approved"),
     )
+    });
 }

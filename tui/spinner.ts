@@ -37,6 +37,105 @@ function formatElapsed(ms: number): string {
     return `${s}.${dec}s`;
 }
 
+// Match CSI, OSC, and 2-byte ESC sequences so truncation never counts or splits ANSI codes
+const ANSI_ESCAPE_RE = /\u001B(?:\[[0-9;?]*[ -/]*[@-~]|\][^\u0007\u001B]*(?:\u0007|\u001B\\)|[@-Z\\-_])/g;
+const graphemeSegmenter = typeof Intl !== "undefined" && "Segmenter" in Intl
+    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+    : null;
+
+function isWideCodePoint(cp: number): boolean {
+    return (
+        (cp >= 0x1100 && cp <= 0x115f) ||
+        cp === 0x2329 || cp === 0x232a ||
+        (cp >= 0x2600 && cp <= 0x27bf) ||
+        (cp >= 0x2e80 && cp <= 0x303e) ||
+        (cp >= 0x3041 && cp <= 0x33ff) ||
+        (cp >= 0x3400 && cp <= 0x4dbf) ||
+        (cp >= 0x4e00 && cp <= 0xa4cf) ||
+        (cp >= 0xac00 && cp <= 0xd7a3) ||
+        (cp >= 0xf900 && cp <= 0xfaff) ||
+        (cp >= 0xfe10 && cp <= 0xfe6f) ||
+        (cp >= 0xff01 && cp <= 0xff60) ||
+        (cp >= 0xffe0 && cp <= 0xffe6) ||
+        (cp >= 0x1f000 && cp <= 0x1fbff) ||
+        (cp >= 0x20000 && cp <= 0x3fffd)
+    );
+}
+
+function graphemeDisplayWidth(grapheme: string): number {
+    let maxWidth = 0;
+    for (const ch of grapheme) {
+        const cp = ch.codePointAt(0) ?? 0;
+        // Zero-width joiners, combining marks, variation selectors, and control chars
+        if (
+            cp < 0x20 ||
+            (cp >= 0x7f && cp < 0xa0) ||
+            cp === 0x200d ||
+            (cp >= 0xfe00 && cp <= 0xfe0f) ||
+            (cp >= 0x0300 && cp <= 0x036f)
+        ) {
+            continue;
+        }
+        const w = isWideCodePoint(cp) ? 2 : 1;
+        if (w > maxWidth) maxWidth = w;
+    }
+    return maxWidth;
+}
+
+function splitGraphemes(text: string): string[] {
+    if (graphemeSegmenter) {
+        return Array.from(graphemeSegmenter.segment(text), (s) => s.segment);
+    }
+    return Array.from(text);
+}
+
+/**
+ * Truncate a string containing ANSI escape sequences to `maxCols` visible
+ * terminal columns without splitting escape codes or leaving unclosed SGR styles.
+ */
+export function truncateAnsi(input: string, maxCols: number): string {
+    if (maxCols <= 0) return "";
+
+    let out = "";
+    let visibleCols = 0;
+    let truncated = false;
+    let lastIndex = 0;
+
+    ANSI_ESCAPE_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+
+    const appendPlain = (segment: string): boolean => {
+        for (const grapheme of splitGraphemes(segment)) {
+            const w = graphemeDisplayWidth(grapheme);
+            if (visibleCols + w > maxCols) {
+                truncated = true;
+                return false;
+            }
+            out += grapheme;
+            visibleCols += w;
+        }
+        return true;
+    };
+
+    while ((match = ANSI_ESCAPE_RE.exec(input)) !== null) {
+        if (match.index > lastIndex) {
+            if (!appendPlain(input.slice(lastIndex, match.index))) break;
+        }
+        out += match[0];
+        lastIndex = ANSI_ESCAPE_RE.lastIndex;
+    }
+
+    if (!truncated && lastIndex < input.length) {
+        appendPlain(input.slice(lastIndex));
+    }
+
+    if (truncated) {
+        out += "\u001B[0m";
+    }
+
+    return out;
+}
+
 export interface TokenState {
     inputConfirmed: number;
     outputConfirmed: number;
@@ -74,6 +173,23 @@ export interface SpinnerOptions {
     hideTime?: boolean;
 }
 
+const activeLoaders: AutonomousLoader[] = [];
+let exitCursorHookRegistered = false;
+
+function ensureExitCursorHook(): void {
+    if (exitCursorHookRegistered) return;
+    exitCursorHookRegistered = true;
+    process.on("exit", () => {
+        if (activeLoaders.some((loader) => loader.needsCursorRestore())) {
+            try {
+                process.stdout.write("\u001B[?25h");
+            } catch {
+                // Ignore stdout errors on process shutdown
+            }
+        }
+    });
+}
+
 class AutonomousLoader {
     private timer: ReturnType<typeof setTimeout> | null = null;
     private currentInterval = METABOLIC_RATES.STEADY;
@@ -84,13 +200,44 @@ class AutonomousLoader {
     private readonly showTime: boolean;
     private tokenState: TokenState = { ...INITIAL_TOKEN_STATE };
 
+    // Tracks active stdout text streaming independently from token telemetry
+    private isWritingStream = false;
+    private streamHasOutput = false;
+    private lastStreamEndedWithNewline = false;
+    private spinnerLineDirty = false;
+    private paused = false;
+    private stopped = false;
+    private cursorHidden = false;
+
     constructor(message: string, showTime = true) {
         this.message = message;
         this.showTime = showTime;
     }
 
+    private get isTTY(): boolean {
+        return Boolean(process.stdout.isTTY);
+    }
+
     get elapsed(): number {
         return Date.now() - this.startTime;
+    }
+
+    public needsCursorRestore(): boolean {
+        return this.cursorHidden;
+    }
+
+    private hideCursor(): void {
+        if (this.isTTY && !this.cursorHidden) {
+            process.stdout.write("\u001B[?25l");
+            this.cursorHidden = true;
+        }
+    }
+
+    private showCursor(): void {
+        if (this.isTTY && this.cursorHidden) {
+            process.stdout.write("\u001B[?25h");
+            this.cursorHidden = false;
+        }
     }
 
     public updateMessage(msg: string) {
@@ -106,35 +253,63 @@ class AutonomousLoader {
         this.tokenState.streaming = true;
     }
 
-    public writeStreamChunk(chunk: string) {
-        if (!chunk) return;
-        
-        if (!this.tokenState.streaming) {
-            // First token packet has dropped! Clear active spinner row cleanly
-            process.stdout.write("\r\u001B[K");
-            this.tokenState.streaming = true;
+    private finishStreamLine(): void {
+        if (!this.isWritingStream) return;
+        if (this.streamHasOutput && !this.lastStreamEndedWithNewline) {
+            process.stdout.write("\n");
         }
-        
-        // Clear the projected spinner row down below before writing the next raw text chunk
-        process.stdout.write("\u001B[s\n\r\u001B[K\u001B[u");
-        
-        process.stdout.write(chunk);
+        this.isWritingStream = false;
+        this.streamHasOutput = false;
+        this.lastStreamEndedWithNewline = false;
+        this.tokenState.streaming = false;
+        this.tokenState.liveChunks = 0;
+    }
+
+    private clearSpinnerLine(): void {
+        if (this.isTTY && this.spinnerLineDirty) {
+            process.stdout.write("\r\u001B[K");
+            this.spinnerLineDirty = false;
+        }
+    }
+
+    public writeStreamChunk(chunk: string) {
+        if (!chunk || this.stopped) return;
+
         this.tokenState.liveChunks++;
-        
-        // Push an instant fluid render layout update
-        this.render();
+        this.tokenState.streaming = true;
+
+        if (!this.isWritingStream) {
+            this.isWritingStream = true;
+            this.streamHasOutput = false;
+            this.lastStreamEndedWithNewline = false;
+            if (this.isTTY && !this.paused) {
+                // Clear the spinner row once before raw text streaming begins;
+                // do not project a spinner below streamed lines (scrolling invalidates saved cursor positions).
+                this.clearSpinnerLine();
+                this.showCursor();
+            }
+        }
+
+        process.stdout.write(chunk);
+        this.streamHasOutput = true;
+        this.lastStreamEndedWithNewline = chunk.endsWith("\n");
     }
 
     public logStep(text: string) {
-        if (this.tokenState.streaming) {
-            // Clear the projected spinner down below cleanly
-            process.stdout.write("\u001B[s\n\r\u001B[K\u001B[u");
-            // Push an intentional newline shift to cleanly separate from the text stream sequence block
-            process.stdout.write("\n");
-            this.tokenState.streaming = false;
-            this.tokenState.liveChunks = 0;
+        if (this.isWritingStream) {
+            this.finishStreamLine();
         }
-        process.stdout.write(`\r\u001B[K${text}\n`);
+        if (this.isTTY) {
+            const prefix = this.spinnerLineDirty ? "\r\u001B[K" : "";
+            this.spinnerLineDirty = false;
+            process.stdout.write(`${prefix}${text}\n`);
+            if (!this.stopped && !this.paused && text !== "") {
+                this.hideCursor();
+                this.render();
+            }
+        } else {
+            process.stdout.write(`${text}\n`);
+        }
     }
 
     public updateTokens(usage: LanguageModelUsage) {
@@ -146,7 +321,6 @@ class AutonomousLoader {
         this.tokenState.outputConfirmed += outTokens;
 
         this.tokenState.liveChunks = 0;
-        // Adjusted: Do not force streaming to false here; leave state teardown to logStep transitions
     }
 
     public getTokenSnapshot(): Readonly<TokenState> {
@@ -156,13 +330,63 @@ class AutonomousLoader {
     start(): void {
         this.startTime = Date.now();
         this.tickCount = 0;
+        this.stopped = false;
+        this.paused = false;
+        this.isWritingStream = false;
+        this.streamHasOutput = false;
+        this.lastStreamEndedWithNewline = false;
+        this.spinnerLineDirty = false;
         this.tokenState = { ...INITIAL_TOKEN_STATE };
-        process.stdout.write("\u001B[?25l"); 
-        this.loop();
+
+        if (this.isTTY) {
+            ensureExitCursorHook();
+            this.hideCursor();
+            this.loop();
+        }
+    }
+
+    public pause(): void {
+        if (this.stopped || this.paused) return;
+        this.paused = true;
+        if (this.timer) {
+            clearTimeout(this.timer);
+            this.timer = null;
+        }
+        if (this.isWritingStream) {
+            this.finishStreamLine();
+        } else {
+            this.clearSpinnerLine();
+        }
+        this.showCursor();
+    }
+
+    public resume(): void {
+        if (this.stopped || !this.paused) return;
+        this.paused = false;
+        if (this.isTTY) {
+            this.hideCursor();
+            this.loop();
+        }
+    }
+
+    public halt(): void {
+        if (this.timer) {
+            clearTimeout(this.timer);
+            this.timer = null;
+        }
+        if (this.isWritingStream) {
+            this.finishStreamLine();
+        } else if (!this.paused) {
+            this.clearSpinnerLine();
+        }
     }
 
     private loop(): void {
-        this.render();
+        if (this.stopped || this.paused || !this.isTTY) return;
+
+        if (!this.isWritingStream) {
+            this.render();
+        }
         this.tickCount++;
 
         const fatigue = Math.min(this.elapsed / 12000, 1.0);
@@ -177,6 +401,8 @@ class AutonomousLoader {
     }
 
     private render(): void {
+        if (!this.isTTY || this.isWritingStream || this.paused || this.stopped) return;
+
         const ms = this.elapsed;
         const fatigue = Math.min(ms / 12000, 1.0);
         let shape = "";
@@ -214,28 +440,40 @@ class AutonomousLoader {
         const line = `  ${coreNode}  ${C.text(this.message)}${tokenDisplay}${telemetry}${ageIndicator}`;
 
         const cols = process.stdout.columns || 80;
-        const truncatedLine = line.slice(0, cols - 1);
+        const truncatedLine = truncateAnsi(line, Math.max(1, cols - 1));
 
-        if (this.tokenState.streaming) {
-            // Project the live breathing spinner seamlessly exactly 1 line under the streaming output cursor position
-            process.stdout.write(`\u001B[s\n\r\u001B[K${truncatedLine}\u001B[u`);
-        } else {
-            // Standard flush on the current active row line
-            process.stdout.write(`\r\u001B[K${truncatedLine}`);
-        }
+        process.stdout.write(`\r\u001B[K${truncatedLine}`);
+        this.spinnerLineDirty = true;
     }
 
     stop(finalLine: string): void {
-        if (this.timer) {
-            clearTimeout(this.timer);
-            this.timer = null;
+        this.stopped = true;
+        this.halt();
+        if (this.isTTY) {
+            const prefix = this.spinnerLineDirty ? "\r\u001B[K" : "";
+            this.spinnerLineDirty = false;
+            process.stdout.write(`${prefix}${finalLine}\n`);
+            this.showCursor();
+        } else {
+            process.stdout.write(`${finalLine}\n`);
         }
-        if (this.tokenState.streaming) {
-            process.stdout.write("\u001B[s\n\r\u001B[K\u001B[u");
-            process.stdout.write("\n");
-            this.tokenState.streaming = false;
-        }
-        process.stdout.write(`\r${"\u001B[K"}${finalLine}\n\u001B[?25h`);
+    }
+}
+
+/**
+ * Temporarily pause any active terminal spinner (e.g., before showing interactive prompts),
+ * then resume it when `task` finishes.
+ */
+export async function withSpinnerPaused<T>(task: () => Promise<T>): Promise<T> {
+    const top = activeLoaders[activeLoaders.length - 1];
+    if (!top) {
+        return task();
+    }
+    top.pause();
+    try {
+        return await task();
+    } finally {
+        top.resume();
     }
 }
 
@@ -243,7 +481,13 @@ export async function withSpinner<T>(
     opts: SpinnerOptions,
     task: (ctx: SpinnerContext) => Promise<T>,
 ): Promise<T> {
+    const parent = activeLoaders[activeLoaders.length - 1];
+    if (parent) {
+        parent.pause();
+    }
+
     const loader = new AutonomousLoader(opts.message, !opts.hideTime);
+    activeLoaders.push(loader);
     loader.start();
 
     const ctx: SpinnerContext = {
@@ -257,6 +501,8 @@ export async function withSpinner<T>(
 
     try {
         const result = await task(ctx);
+        loader.halt();
+
         const totalTime = loader.elapsed;
         const elapsedStr = formatElapsed(totalTime);
         const tokens = loader.getTokenSnapshot();
@@ -274,7 +520,11 @@ export async function withSpinner<T>(
                 `${C.dim("·")} ` +
                 `⚡${C.success(String(velocity))} ${C.dim("tok/s")}`;
 
-            process.stdout.write(`\r${"\u001B[K"}${summaryLine}\n`);
+            if (process.stdout.isTTY) {
+                process.stdout.write(`\r\u001B[K${summaryLine}\n`);
+            } else {
+                process.stdout.write(`${summaryLine}\n`);
+            }
         }
 
         let endingIcon = "🌱";
@@ -288,6 +538,7 @@ export async function withSpinner<T>(
         loader.stop(done);
         return result;
     } catch (e) {
+        loader.halt();
         const elapsedStr = formatElapsed(loader.elapsed);
         const fail = opts.failMessage
             ? ` 🌋 ${C.error("✘")} ${C.text(opts.message)} ${C.dim(`— ${opts.failMessage}`)} ${C.dim(`(${elapsedStr})`)}`
@@ -295,5 +546,13 @@ export async function withSpinner<T>(
             
         loader.stop(fail);
         throw e;
+    } finally {
+        const idx = activeLoaders.lastIndexOf(loader);
+        if (idx !== -1) {
+            activeLoaders.splice(idx, 1);
+        }
+        if (parent) {
+            parent.resume();
+        }
     }
 }
