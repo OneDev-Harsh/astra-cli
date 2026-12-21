@@ -1,10 +1,9 @@
 /// <reference lib="dom" />
 import fs from "fs";
 import path from "path";
-import type { Page } from "playwright";
 import { tool } from "ai";
 import { z } from "zod";
-import { BrowserService } from "./browser-service";
+import { BrowserService, type BrowserPage as Page } from "./browser-service";
 import { logAndContinue } from "../../core/logger";
 
 /**
@@ -205,24 +204,20 @@ export function createNativeBrowserTools() {
         // No need for manual dblclick+Backspace which only selects one word.
         await locator.fill(text);
 
-        // Dispatch native events as a fallback for frameworks (React, Vue)
-        // that rely on the native value setter to trigger synthetic events.
+        // Dispatch native events only on standard HTML inputs/textareas (avoids
+        // TypeError: Illegal invocation on contenteditable divs).
         await locator.evaluate((el: Element, value: string) => {
-            // Try HTMLInputElement setter first, then HTMLTextAreaElement
-            const inputSetter = Object.getOwnPropertyDescriptor(
-                window.HTMLInputElement.prototype, "value",
-            )?.set;
-            const textareaSetter = Object.getOwnPropertyDescriptor(
-                window.HTMLTextAreaElement.prototype, "value",
-            )?.set;
-
-            const setter = el instanceof HTMLTextAreaElement ? textareaSetter : inputSetter;
-            if (setter) {
-                setter.call(el, value);
+            if (!(el instanceof HTMLInputElement) && !(el instanceof HTMLTextAreaElement)) {
+                return;
             }
-
-            el.dispatchEvent(new Event("input", { bubbles: true }));
-            el.dispatchEvent(new Event("change", { bubbles: true }));
+            const setter = el instanceof HTMLTextAreaElement
+                ? Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")?.set
+                : Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
+            if (setter && el.value !== value) {
+                setter.call(el, value);
+                el.dispatchEvent(new Event("input", { bubbles: true }));
+                el.dispatchEvent(new Event("change", { bubbles: true }));
+            }
         }, text);
     }
 
@@ -243,15 +238,14 @@ export function createNativeBrowserTools() {
                     const normalizedUrl = normalizeUrl(url);
                     const page = await browserService.getPage();
 
-                    // Wait safely for the initial document context layout commit
                     const response = await page.goto(normalizedUrl, {
-                        waitUntil: "commit",
+                        waitUntil: "domcontentloaded",
                         timeout: 30_000,
                     });
 
-                    // Ensure SPA frameworks are hydrated before yielding control
-                    await page.waitForLoadState("load", { timeout: 15_000 }).catch(() => {});
-                    await page.waitForTimeout(1500).catch(() => {});
+                    // Allow immediate client hydration without stalling 15s on heavy third-party assets
+                    await page.waitForLoadState("load", { timeout: 4_000 }).catch(() => {});
+                    await page.waitForTimeout(400).catch(() => {});
 
                     const status = response?.status() ?? 0;
                     const finalUrl = page.url();
@@ -340,7 +334,7 @@ export function createNativeBrowserTools() {
                             const htmlEl = el as HTMLElement;
                             if (typeof htmlEl.getBoundingClientRect !== "function") return false;
                             const r = htmlEl.getBoundingClientRect();
-                            if (r.width === 0 && r.height === 0) return false;
+                            if (r.width === 0 || r.height === 0) return false;
                             const s = window.getComputedStyle(htmlEl);
                             return (
                                 s.display !== "none" &&
@@ -352,34 +346,77 @@ export function createNativeBrowserTools() {
                         const escAttr = (val: string) =>
                             val.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
 
+                        const isUnique = (sel: string): boolean => {
+                            try {
+                                return document.querySelectorAll(sel).length === 1;
+                            } catch {
+                                return false;
+                            }
+                        };
+
                         const bestSelector = (el: Element): string => {
                             const h = el as HTMLElement;
-                            if (h.id) return `#${CSS.escape(h.id)}`;
-                            const aria = h.getAttribute("aria-label");
-                            if (aria) return `[aria-label="${escAttr(aria)}"]`;
-                            const name = (h as unknown as HTMLInputElement).name;
-                            if (name) return `${h.tagName.toLowerCase()}[name="${escAttr(name)}"]`;
-                            const testId = h.getAttribute("data-testid");
-                            if (testId) return `[data-testid="${escAttr(testId)}"]`;
-                            // Fallback: nth-of-type for disambiguation
-                            const parent = el.parentElement;
-                            if (parent) {
-                                const siblings = Array.from(parent.children).filter(
-                                    (c) => c.tagName === el.tagName,
-                                );
-                                if (siblings.length > 1) {
-                                    const idx = siblings.indexOf(el) + 1;
-                                    return `${h.tagName.toLowerCase()}:nth-of-type(${idx})`;
-                                }
+                            if (h.id) {
+                                const idSel = `#${CSS.escape(h.id)}`;
+                                if (isUnique(idSel)) return idSel;
                             }
-                            return h.tagName.toLowerCase();
+                            const testId = h.getAttribute("data-testid");
+                            if (testId) {
+                                const sel = `[data-testid="${escAttr(testId)}"]`;
+                                if (isUnique(sel)) return sel;
+                            }
+                            const aria = h.getAttribute("aria-label");
+                            if (aria) {
+                                const sel = `[aria-label="${escAttr(aria)}"]`;
+                                if (isUnique(sel)) return sel;
+                            }
+                            const name = (h as unknown as HTMLInputElement).name;
+                            if (name) {
+                                const sel = `${h.tagName.toLowerCase()}[name="${escAttr(name)}"]`;
+                                if (isUnique(sel)) return sel;
+                            }
+                            const rawText = (h.innerText ?? "").trim();
+                            if (
+                                rawText &&
+                                rawText.length <= 40 &&
+                                !rawText.includes("\n") &&
+                                (h.tagName === "BUTTON" ||
+                                    h.tagName === "A" ||
+                                    h.getAttribute("role") === "button" ||
+                                    h.getAttribute("role") === "link")
+                            ) {
+                                return `text="${rawText.replace(/"/g, '\\"')}"`;
+                            }
+                            // Build a parent-anchored CSS path so selectors stay unambiguous
+                            const segments: string[] = [];
+                            let cur: Element | null = el;
+                            for (let depth = 0; cur && depth < 4 && cur !== document.body; depth++) {
+                                const tag = cur.tagName.toLowerCase();
+                                const curHtml = cur as HTMLElement;
+                                if (curHtml.id && depth > 0) {
+                                    segments.unshift(`#${CSS.escape(curHtml.id)}`);
+                                    break;
+                                }
+                                const parent: Element | null = cur.parentElement;
+                                if (parent) {
+                                    const sameTag = Array.from(parent.children).filter(
+                                        (c: Element) => c.tagName === cur!.tagName,
+                                    );
+                                    const idx = sameTag.indexOf(cur) + 1;
+                                    segments.unshift(sameTag.length > 1 ? `${tag}:nth-of-type(${idx})` : tag);
+                                } else {
+                                    segments.unshift(tag);
+                                }
+                                cur = parent;
+                            }
+                            return segments.join(" > ");
                         };
 
                         const lines: string[] = [];
                         const seen = new Set<string>();
 
                         const elements = document.querySelectorAll(
-                            "h1,h2,h3,h4,a,button,input,select,textarea,form,img," +
+                            "h1,h2,h3,h4,a,button,input,select,textarea,[contenteditable='true'],form,img," +
                             "[role='button'],[role='link'],[role='textbox'],[role='searchbox'],[role='form']",
                         );
 
@@ -403,8 +440,14 @@ export function createNativeBrowserTools() {
                                 line = `[Input:${inp.type}] placeholder="${inp.placeholder}" | \`${sel}\``;
                             } else if (tag === "select") {
                                 line = `[Select] | \`${sel}\``;
-                            } else if (tag === "textarea") {
-                                line = `[Textarea] placeholder="${(el as HTMLTextAreaElement).placeholder}" | \`${sel}\``;
+                            } else if (
+                                tag === "textarea" ||
+                                el.getAttribute("contenteditable") === "true" ||
+                                el.getAttribute("role") === "textbox" ||
+                                el.getAttribute("role") === "searchbox"
+                            ) {
+                                const label = (el as HTMLTextAreaElement).placeholder || el.getAttribute("aria-label") || "";
+                                line = `[Textbox] label="${label}" | \`${sel}\``;
                             } else if (tag === "form") {
                                 const action = (el as HTMLFormElement).action || "";
                                 const method = (el as HTMLFormElement).method || "GET";
@@ -424,7 +467,7 @@ export function createNativeBrowserTools() {
                         return {
                             title: document.title,
                             url: window.location.href,
-                            elements: lines.slice(0, 200),
+                            elements: lines.slice(0, 120),
                         };
                     });
 

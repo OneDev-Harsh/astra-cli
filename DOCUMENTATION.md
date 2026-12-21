@@ -898,8 +898,9 @@ astrabot/
 │   │   ├── types.ts                # ActionType, ActionLog, AgentConfig
 │   │   ├── action-tracker.ts       # Append-only action log
 │   │   ├── agent-tools.ts          # 39 Vercel AI SDK tools
-│   │   ├── browser-service.ts      # Playwright browser manager
-│   │   ├── browser-tools.ts        # 26 Playwright-based browser tools
+│   │   ├── cdp-browser.ts          # Bun-native WebSocket CDP driver (CdpConnection, CdpPage, CdpLocator)
+│   │   ├── browser-service.ts      # Chromium/Chrome/Edge CDP browser lifecycle manager
+│   │   ├── browser-tools.ts        # 26 browser automation tools
 │   │   ├── tool-executor.ts        # Staging overlay + implementations
 │   │   ├── diff-view.ts            # Unified diff generation
 │   │   ├── approval.ts             # Approval flow
