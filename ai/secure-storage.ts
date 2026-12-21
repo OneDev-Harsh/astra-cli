@@ -15,6 +15,7 @@ import { randomBytes, createCipheriv, createDecipheriv, scryptSync } from "crypt
 import fs from "fs";
 import path from "path";
 import { homedir } from "os";
+import { getConfigDir } from "../config/index.ts";
 
 // ── Constants ──────────────────────────────────────────────────────────────
 
@@ -23,8 +24,13 @@ const ACCOUNT_SANDBOX_KEY = "sandbox-api-key";
 const ACCOUNT_AUTH_TOKEN = "sandbox-auth-token";
 const ACCOUNT_SIGNING_SECRET = "sandbox-signing-secret";
 
-const FALLBACK_DIR = path.join(homedir(), ".astra", ".secure");
-const FALLBACK_FILE = path.join(FALLBACK_DIR, "sandbox.enc");
+function getFallbackDir(): string {
+  return path.join(getConfigDir(), ".secure");
+}
+
+function getFallbackFile(): string {
+  return path.join(getFallbackDir(), "sandbox.enc");
+}
 const ALGORITHM = "aes-256-gcm";
 const KEY_LENGTH = 32;
 const IV_LENGTH = 16;
@@ -43,6 +49,7 @@ let keytarInstance: Keytar | null = null;
 let keytarAvailable: boolean | null = null;
 
 async function getKeytar(): Promise<Keytar | null> {
+  if (process.env.ASTRA_DISABLE_KEYCHAIN === "true") return null;
   if (keytarAvailable !== null) return keytarInstance;
 
   try {
@@ -87,7 +94,7 @@ function getMachineId(): string {
   }
 
   // Last resort: generate a stable ID and store it
-  const customIdPath = path.join(homedir(), ".astra", ".machine-id");
+  const customIdPath = path.join(getConfigDir(), ".machine-id");
   try {
     if (fs.existsSync(customIdPath)) {
       return fs.readFileSync(customIdPath, "utf8").trim();
@@ -159,31 +166,33 @@ function decryptValue(encoded: string): string | null {
 }
 
 async function fallbackSet(key: string, value: string): Promise<void> {
-  fs.mkdirSync(FALLBACK_DIR, { recursive: true });
+  const fallbackDir = getFallbackDir();
+  const fallbackFile = getFallbackFile();
+  fs.mkdirSync(fallbackDir, { recursive: true });
 
   // Read existing store first to merge (don't overwrite other keys)
   let store: Record<string, string> = {};
   try {
-    if (fs.existsSync(FALLBACK_FILE)) {
-      const raw = fs.readFileSync(FALLBACK_FILE, "utf8");
+    if (fs.existsSync(fallbackFile)) {
+      const raw = fs.readFileSync(fallbackFile, "utf8");
       store = JSON.parse(raw);
     }
   } catch { /* corrupted or missing — start fresh */ }
 
   // Write atomically: write to temp, then rename
-  const tmpFile = FALLBACK_FILE + ".tmp";
+  const tmpFile = fallbackFile + ".tmp";
   const encrypted = encryptValue(value);
   store[key] = encrypted;
   fs.writeFileSync(tmpFile, JSON.stringify(store), "utf8");
-  fs.renameSync(tmpFile, FALLBACK_FILE);
+  fs.renameSync(tmpFile, fallbackFile);
 
   // Restrict permissions
-  try { fs.chmodSync(FALLBACK_FILE, 0o600); } catch { /* Windows */ }
+  try { fs.chmodSync(fallbackFile, 0o600); } catch { /* Windows */ }
 }
 
 async function fallbackGet(key: string): Promise<string | null> {
   try {
-    const raw = fs.readFileSync(FALLBACK_FILE, "utf8");
+    const raw = fs.readFileSync(getFallbackFile(), "utf8");
     const store: Record<string, string> = JSON.parse(raw);
     const encrypted = store[key];
     if (!encrypted) return null;
@@ -195,15 +204,16 @@ async function fallbackGet(key: string): Promise<string | null> {
 
 async function fallbackDelete(key: string): Promise<boolean> {
   try {
-    const raw = fs.readFileSync(FALLBACK_FILE, "utf8");
+    const fallbackFile = getFallbackFile();
+    const raw = fs.readFileSync(fallbackFile, "utf8");
     const store: Record<string, string> = JSON.parse(raw);
     if (!(key in store)) return false;
     delete store[key];
 
     if (Object.keys(store).length === 0) {
-      fs.unlinkSync(FALLBACK_FILE);
+      fs.unlinkSync(fallbackFile);
     } else {
-      fs.writeFileSync(FALLBACK_FILE, JSON.stringify(store), "utf8");
+      fs.writeFileSync(fallbackFile, JSON.stringify(store), "utf8");
     }
     return true;
   } catch {

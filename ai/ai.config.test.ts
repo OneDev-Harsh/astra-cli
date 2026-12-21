@@ -4,6 +4,43 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 
+function buildIsolatedEnv(
+    tmpHome: string,
+    overrides: Record<string, string | undefined> = {},
+): Record<string, string> {
+    const cleanEnv: Record<string, string | undefined> = {
+        ...process.env,
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        ASTRA_CONFIG_DIR: path.join(tmpHome, ".astra"),
+        ASTRA_DISABLE_KEYCHAIN: "true",
+    };
+
+    for (const key of [
+        "OPENROUTER_API_KEY",
+        "OPENROUTER_DEFAULT_MODEL",
+        "ASTRA_PROFILE",
+        "ASTRA_PROVIDER",
+        "ASTRA_MODEL",
+        "ASTRA_LOCAL_BASE_URL",
+        "ASTRA_LOCAL_MODEL",
+        "ASTRA_LOCAL_API_KEY",
+        "ASTRA_TOOL_PROFILE",
+        "ASTRA_CONFIG",
+        "ASTRA_CONFIG_CONTENT",
+        "ASTRA_SANDBOX_ENABLED",
+    ]) {
+        delete cleanEnv[key];
+    }
+
+    for (const [k, v] of Object.entries(overrides)) {
+        if (v === undefined) delete cleanEnv[k];
+        else cleanEnv[k] = v;
+    }
+
+    return cleanEnv as Record<string, string>;
+}
+
 describe("ai/ai.config sandbox fallback", () => {
     test("falls back to standard OpenRouter config when sandbox credentials are missing", () => {
         const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "astra-aiconfig-test-"));
@@ -14,17 +51,13 @@ describe("ai/ai.config sandbox fallback", () => {
                 const model = await getAgentModel();
                 console.log("MODEL_ID:" + model.modelId);
             `;
-            const res = spawnSync("bun", ["-e", script], {
+            const res = spawnSync("bun", ["--no-env-file", "-e", script], {
                 cwd: path.resolve(import.meta.dir, ".."),
-                env: {
-                    ...process.env,
-                    HOME: tmpHome,
-                    USERPROFILE: tmpHome,
-                    ASTRA_CONFIG_DIR: path.join(tmpHome, ".astra"),
+                env: buildIsolatedEnv(tmpHome, {
                     ASTRA_SANDBOX_ENABLED: "true",
                     OPENROUTER_API_KEY: "sk-or-v1-test-fallback-key-1234567890",
                     OPENROUTER_DEFAULT_MODEL: "anthropic/claude-3.5-sonnet",
-                },
+                }),
                 encoding: "utf8",
                 timeout: 5000,
             });
@@ -50,19 +83,12 @@ describe("ai/ai.config sandbox fallback", () => {
                     console.log("ERR:" + err.message);
                 }
             `;
-            const cleanEnv: Record<string, string | undefined> = {
-                ...process.env,
-                HOME: tmpHome,
-                USERPROFILE: tmpHome,
-                ASTRA_CONFIG_DIR: path.join(tmpHome, ".astra"),
-                ASTRA_SANDBOX_ENABLED: "true",
-            };
-            delete cleanEnv.OPENROUTER_API_KEY;
-            delete cleanEnv.OPENROUTER_DEFAULT_MODEL;
 
-            const res = spawnSync("bun", ["-e", script], {
+            const res = spawnSync("bun", ["--no-env-file", "-e", script], {
                 cwd: path.resolve(import.meta.dir, ".."),
-                env: cleanEnv as Record<string, string>,
+                env: buildIsolatedEnv(tmpHome, {
+                    ASTRA_SANDBOX_ENABLED: "true",
+                }),
                 encoding: "utf8",
                 timeout: 5000,
             });

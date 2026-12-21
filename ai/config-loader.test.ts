@@ -33,14 +33,28 @@ describe("ai/config-loader", () => {
                 console.log(JSON.stringify({ agentRetry, multiRetry }));
             `;
 
-            const res = spawnSync("bun", ["-e", script], {
+            const cleanEnv: Record<string, string | undefined> = {
+                ...process.env,
+                HOME: tmpHome,
+                USERPROFILE: tmpHome,
+                ASTRA_CONFIG_DIR: path.join(tmpHome, ".astra"),
+            };
+            for (const key of [
+                "OPENROUTER_API_KEY",
+                "OPENROUTER_DEFAULT_MODEL",
+                "ASTRA_CONFIG",
+                "ASTRA_CONFIG_CONTENT",
+                "ASTRA_AGENT_RETRY_ENABLED",
+                "ASTRA_AGENT_RETRY_MAX",
+                "ASTRA_MULTI_RETRY_MAX",
+                "ASTRA_MULTI_RETRY_BACKOFF",
+            ]) {
+                delete cleanEnv[key];
+            }
+
+            const res = spawnSync("bun", ["--no-env-file", "-e", script], {
                 cwd: path.resolve(import.meta.dir, ".."),
-                env: {
-                    ...process.env,
-                    HOME: tmpHome,
-                    USERPROFILE: tmpHome,
-                    ASTRA_CONFIG_DIR: path.join(tmpHome, ".astra"),
-                },
+                env: cleanEnv as Record<string, string>,
                 encoding: "utf8",
                 timeout: 5000,
             });

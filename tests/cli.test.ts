@@ -5,7 +5,12 @@ import path from "path";
 
 const TEST_HOME = path.join(import.meta.dir, "sandbox_home");
 const ENV_OPTS = {
-    env: { ...process.env, HOME: TEST_HOME, USERPROFILE: TEST_HOME },
+    env: {
+        ...process.env,
+        HOME: TEST_HOME,
+        USERPROFILE: TEST_HOME,
+        ASTRA_CONFIG_DIR: path.join(TEST_HOME, ".astra"),
+    },
 };
 
 describe("Astra CLI Integration Smoke Tests", () => {
@@ -23,12 +28,12 @@ describe("Astra CLI Integration Smoke Tests", () => {
     });
 
     test("Global version flag returns expected semver string", () => {
-        const output = execSync("bun index.ts --version", ENV_OPTS).toString().trim();
+        const output = execSync("bun --no-env-file index.ts --version", ENV_OPTS).toString().trim();
         expect(output).toMatch(/^\d+\.\d+\.\d+/);
     }, 15_000);
 
     test("Help flag displays primary commands block natively", () => {
-        const output = execSync("bun index.ts --help", ENV_OPTS).toString();
+        const output = execSync("bun --no-env-file index.ts --help", ENV_OPTS).toString();
         expect(output).toContain("wakeup");
         expect(output).toContain("setup");
         expect(output).toContain("play");
