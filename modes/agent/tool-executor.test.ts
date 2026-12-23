@@ -107,16 +107,106 @@ describe("ToolExecutor staging, safety, and tools", () => {
         roCfg.codebasePath = tmpDir;
         roCfg.tools.allowShellExecution = false;
         const roExec = new ToolExecutor(new ActionTracker(), roCfg);
-        expect(() => roExec.runCommand("echo hi")).toThrow(/Shell execution disabled/);
-        expect(() => roExec.runTests()).toThrow(/Shell execution disabled/);
+        await expect(roExec.runCommand("echo hi")).rejects.toThrow(/Shell execution disabled/);
+        await expect(roExec.runTests()).rejects.toThrow(/Shell execution disabled/);
 
-        const msg = executor.runBackgroundCommand({
+        const bgTracker = new ActionTracker();
+        const bgCfg = defaultAgentConfig();
+        bgCfg.codebasePath = tmpDir;
+        const bgExec = new ToolExecutor(bgTracker, bgCfg, {
+            approveShellCommand: async () => "allow_once",
+        });
+
+        const msg = await bgExec.runBackgroundCommand({
             command: process.platform === "win32" ? "cmd /c exit 0" : "true",
             cwd: ".",
         });
         expect(msg).toContain("Background process started");
-        expect(tracker.getPendingMutations().length).toBe(0);
+        expect(bgTracker.getPendingMutations().length).toBe(0);
         await new Promise((r) => setTimeout(r, 150));
+    });
+
+    test("shell commands enforce shellPolicy, allow_once, allow_session caching, deny logging, and fail-closed defaults", async () => {
+        const echoCmd = process.platform === "win32" ? "cmd /c echo ok-shell" : "node -e \"console.log('ok-shell')\"";
+
+        // 1. Default fail-closed without an approver on mutating command
+        const deniedRes = await executor.runCommand(echoCmd);
+        expect(deniedRes.denied).toBe(true);
+        expect(deniedRes.exitCode).toBe(1);
+        expect(deniedRes.stderr).toContain("denied");
+        expect(tracker.getActions().some((a) => a.type === "tool_execute" && a.status === "rejected")).toBe(true);
+
+        // 2. Read-only command succeeds without invoking approveShellCommand
+        let calls = 0;
+        const seqCfg = defaultAgentConfig();
+        seqCfg.codebasePath = tmpDir;
+        const seqTracker = new ActionTracker();
+        const seqExec = new ToolExecutor(seqTracker, seqCfg, {
+            shellPolicy: "ask",
+            approveShellCommand: async () => {
+                calls++;
+                return "allow_once";
+            },
+        });
+        const roCheck = await seqExec.runCommand("bun --version");
+        expect(roCheck.exitCode).toBe(0);
+        expect(calls).toBe(0);
+
+        // 3. allow_once prompts each time; allow_session caches ONLY that exact normalized command
+        let sessionCalls: string[] = [];
+        const cachedExec = new ToolExecutor(new ActionTracker(), seqCfg, {
+            shellPolicy: "ask",
+            approveShellCommand: async (req) => {
+                sessionCalls.push(req.command);
+                return req.command.includes("cache-me") ? "allow_session" : "allow_once";
+            },
+        });
+        const onceCmd = process.platform === "win32" ? "cmd /c echo once-only" : "node -e \"console.log('once-only')\"";
+        const cacheCmd = process.platform === "win32" ? "cmd /c echo cache-me" : "node -e \"console.log('cache-me')\"";
+
+        await cachedExec.runCommand(onceCmd);
+        await cachedExec.runCommand(onceCmd);
+        expect(sessionCalls.filter((c) => c === onceCmd)).toHaveLength(2);
+
+        const c1 = await cachedExec.runCommand(cacheCmd);
+        const c2 = await cachedExec.runCommand(cacheCmd);
+        expect(c1.stdout).toContain("cache-me");
+        expect(c2.stdout).toContain("cache-me");
+        expect(sessionCalls.filter((c) => c === cacheCmd)).toHaveLength(1);
+
+        // 4. User deny logs rejected action cleanly and blocks background process too
+        const denyTracker = new ActionTracker();
+        const denyExec = new ToolExecutor(denyTracker, seqCfg, {
+            shellPolicy: "ask",
+            approveShellCommand: async () => "deny",
+        });
+        const denyBg = await denyExec.runBackgroundCommand({ command: cacheCmd });
+        expect(denyBg).toContain("denied by user");
+        expect(denyTracker.getActions().some((a) => a.status === "rejected")).toBe(true);
+
+        // 5. allow-readonly rejects mutating command without prompting; allow-all permits safe non-blocked command
+        let readonlyPrompts = 0;
+        const roPolicyExec = new ToolExecutor(new ActionTracker(), seqCfg, {
+            shellPolicy: "allow-readonly",
+            approveShellCommand: async () => {
+                readonlyPrompts++;
+                return "allow_once";
+            },
+        });
+        const roBlocked = await roPolicyExec.runCommand(echoCmd);
+        expect(roBlocked.denied).toBe(true);
+        expect(readonlyPrompts).toBe(0);
+
+        const allowAllExec = new ToolExecutor(new ActionTracker(), seqCfg, {
+            shellPolicy: "allow-all",
+        });
+        const allOk = await allowAllExec.runCommand(echoCmd);
+        expect(allOk.exitCode).toBe(0);
+        expect(allOk.stdout).toContain("ok-shell");
+        // Hard-blocked catastrophic command is still denied even under allow-all
+        const blockedCat = await allowAllExec.runCommand("rm -rf /");
+        expect(blockedCat.denied).toBe(true);
+        expect(blockedCat.stderr).toContain("Blocked");
     });
 
     test("createAgentTools exposes full executor toolset", () => {

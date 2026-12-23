@@ -30,10 +30,11 @@ import {
   testLocalConnection,
   type ModelOverride,
 } from "./ai";
-import { getConfig, PROVIDER_TYPES, TOOL_PROFILES, type ProviderType, type ToolProfile } from "./config/index.ts";
+import { getConfig, PROVIDER_TYPES, SHELL_POLICY_MODES, TOOL_PROFILES, type ProviderType, type ToolProfile } from "./config/index.ts";
 import { withSpinner } from "./tui/spinner";
 import { registerProcessErrorHandlers } from "./core/logger";
 import { runAgentMode } from "./modes/agent/orchestrator";
+import { parseShellPolicyMode, setRuntimeShellPolicy } from "./modes/agent/shell-policy.ts";
 import { runLocalSetupFlow } from "./modes/local-setup";
 import { removeSavedProfile, switchActiveProfile } from "./modes/setup-state";
 
@@ -70,7 +71,8 @@ program
   .option("--model <model>", "Override model identifier for this run")
   .option("--base-url <url>", "Override local OpenAI-compatible server base URL")
   .option("--no-think", "Disable thinking/reasoning output on local models for this run")
-  .option("--tool-profile <profile>", "Tool set profile: auto, full, or core");
+  .option("--tool-profile <profile>", "Tool set profile: auto, full, or core")
+  .option("--shell-policy <policy>", "Shell execution policy: ask, allow-readonly, or allow-all");
 
 program.hook("preAction", () => {
   const opts = program.opts<{
@@ -80,6 +82,7 @@ program.hook("preAction", () => {
     baseUrl?: string;
     think?: boolean;
     toolProfile?: string;
+    shellPolicy?: string;
   }>();
 
   const overrides: ModelOverride = {};
@@ -105,6 +108,19 @@ program.hook("preAction", () => {
   }
 
   setRuntimeModelOverrides(overrides);
+
+  if (opts.shellPolicy) {
+    try {
+      setRuntimeShellPolicy(parseShellPolicyMode(opts.shellPolicy));
+    } catch {
+      console.error(
+        chalk.red(`\n  ✗ Unknown shell policy "${opts.shellPolicy}". Use: ${SHELL_POLICY_MODES.join(", ")}.\n`),
+      );
+      process.exit(1);
+    }
+  } else {
+    setRuntimeShellPolicy(undefined);
+  }
 });
 
 async function runLocalDiagnostics(): Promise<void> {

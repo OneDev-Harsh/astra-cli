@@ -1,12 +1,12 @@
 import type { ActionTracker } from "./action-tracker";
 import chalk from "chalk";
 import {select, isCancel} from '@clack/prompts'
-import type { ActionLog } from "./types";
+import type { ActionLog, ShellApprovalCallback, ShellApprovalDecision } from "./types";
 import { composeBeforeAfter, formatPatch } from "./diff-view";
 import { renderTerminalMarkdown } from "../../tui/terminal-md";
 import { withSpinnerPaused } from "../../tui/spinner";
 
-interface ReviewGroup{
+export interface ReviewGroup{
     label:string;
     actionIds:string[],
     patch:string | null
@@ -17,7 +17,7 @@ interface ApprovalFlowOptions {
     skipBatchPrompt?: boolean;
 }
 
-function groupPending(pending: ActionLog[]): ReviewGroup[] {
+export function groupPending(pending: ActionLog[]): ReviewGroup[] {
     const byPath = new Map<string, ActionLog[]>();
     const shells: ActionLog[] = [];
 
@@ -184,4 +184,41 @@ export async function runApprovalFlow(
         tracker.getActions().some((x) => x.id === a.id && x.status === "approved"),
     )
     });
+}
+
+/**
+ * Interactive inline confirmation prompt for potentially mutating or un-allowlisted
+ * shell commands triggered by `run_command` / `run_background_command`.
+ * Fails closed (`"deny"`) in non-TTY environments.
+ */
+export function createInteractiveShellApprover(): ShellApprovalCallback {
+    return async (req): Promise<ShellApprovalDecision> => {
+        if (!process.stdin.isTTY) {
+            return "deny";
+        }
+
+        return withSpinnerPaused(async () => {
+            const kindLabel = req.isBackground ? "Background Shell Command" : "Shell Command";
+            console.log(
+                `\n  ${chalk.yellow("⚠")} ${chalk.bold(`${kindLabel} Requires Approval`)}`,
+            );
+            console.log(`    ${chalk.dim("Command:")} ${chalk.magenta(req.command)}`);
+            console.log(`    ${chalk.dim("CWD:")}     ${chalk.gray(req.cwd)}`);
+            console.log(`    ${chalk.dim("Reason:")}  ${chalk.dim(req.reason)}\n`);
+
+            const choice = await select({
+                message: "Execute this command?",
+                options: [
+                    { value: "allow_once", label: "Allow once" },
+                    { value: "allow_session", label: "Allow this exact command for this session" },
+                    { value: "deny", label: "Deny (keep running)" },
+                ],
+            });
+
+            if (isCancel(choice)) {
+                return "deny";
+            }
+            return choice as ShellApprovalDecision;
+        });
+    };
 }

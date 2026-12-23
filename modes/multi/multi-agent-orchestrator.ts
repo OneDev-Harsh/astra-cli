@@ -1,6 +1,5 @@
 import type {
   AgentConfig,
-  AgentContext,
   AgentExecutionResult,
   AgentMessage,
   MultiAgentWorkflow,
@@ -12,7 +11,13 @@ import { AgentPoolManager } from "./agent-pool-manager";
 import { MessageBroker } from "./message-broker";
 import { ActionTracker } from "../agent/action-tracker";
 import { ToolExecutor } from "../agent/tool-executor";
-import { defaultAgentConfig, type AgentConfig as SingleAgentConfig } from "../agent/types";
+import {
+  defaultAgentConfig,
+  type AgentConfig as SingleAgentConfig,
+  type ShellApprovalCallback,
+  type ToolExecutorOptions,
+} from "../agent/types";
+import type { ShellPolicyMode } from "../../config/index.ts";
 import { createAgentTools } from "../agent/agent-tools";
 import { ToolLoopAgent, stepCountIs } from "ai";
 import { getAgentModel, getMultiRetryConfig } from "../../ai";
@@ -113,13 +118,25 @@ export class MultiAgentOrchestrator {
   private agents: Map<string, any> = new Map();
   private sharedTracker: ActionTracker;
   private eventListeners: OrchestratorEventListener[] = [];
+  private executorOptions: ToolExecutorOptions;
 
-  constructor(workflow: MultiAgentWorkflow, options: { quiet?: boolean } = {}) {
+  constructor(
+    workflow: MultiAgentWorkflow,
+    options: {
+      quiet?: boolean;
+      approveShellCommand?: ShellApprovalCallback;
+      shellPolicy?: ShellPolicyMode;
+    } = {},
+  ) {
     this.workflow = workflow;
     this.poolManager = new AgentPoolManager();
     this.messageBroker = new MessageBroker();
     this.sharedTracker = new ActionTracker();
     this.logger = createLogger(Boolean(options.quiet));
+    this.executorOptions = {
+      approveShellCommand: options.approveShellCommand,
+      shellPolicy: options.shellPolicy,
+    };
 
     this.logger.info(
       "ORCHESTRATOR",
@@ -295,7 +312,7 @@ export class MultiAgentOrchestrator {
       }
     }
 
-    const executor = new ToolExecutor(tracker, config);
+    const executor = new ToolExecutor(tracker, config, this.executorOptions);
     return { tracker, executor };
   }
 

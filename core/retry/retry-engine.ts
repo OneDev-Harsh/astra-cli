@@ -10,7 +10,6 @@ import {
     type RetryStats,
     type RetryResult,
     type ClassifiedError,
-    DEFAULT_RETRY_CONFIG,
     mergeRetryConfig,
 } from './retry-config';
 import { classifyError } from './error-classifier';

@@ -2,25 +2,96 @@ import { spawn, spawnSync, type ChildProcess } from "child_process";
 import fs from "fs";
 import os from "os";
 import path from "path";
-import { chromium } from "playwright";
 import { logAndContinue } from "../../core/logger";
 import { CdpConnection, CdpPage, type BrowserPage } from "./cdp-browser";
 
 export type { BrowserPage } from "./cdp-browser";
 
 /**
- * Resolve available Chrome / Edge / Playwright Chromium binaries across Windows,
+ * Scan standard Playwright Chromium cache directories without requiring `playwright`
+ * to be installed as a runtime dependency.
+ */
+function findPlaywrightCachedBrowsers(headless: boolean): string[] {
+  const results: string[] = [];
+  const customRoot = process.env["PLAYWRIGHT_BROWSERS_PATH"];
+  const roots: string[] = [];
+  if (customRoot && customRoot !== "0") {
+    roots.push(customRoot);
+  }
+  if (process.platform === "win32") {
+    if (process.env["LOCALAPPDATA"]) {
+      roots.push(path.join(process.env["LOCALAPPDATA"], "ms-playwright"));
+    }
+  } else if (process.platform === "darwin") {
+    roots.push(path.join(os.homedir(), "Library", "Caches", "ms-playwright"));
+  } else {
+    const xdgCache = process.env["XDG_CACHE_HOME"] || path.join(os.homedir(), ".cache");
+    roots.push(path.join(xdgCache, "ms-playwright"));
+  }
+
+  for (const root of roots) {
+    if (!fs.existsSync(root)) continue;
+    let entries: string[] = [];
+    try {
+      entries = fs
+        .readdirSync(root)
+        .filter((d) => d.startsWith("chromium-") || (headless && d.startsWith("chromium_headless_shell-")))
+        .sort()
+        .reverse();
+    } catch {
+      continue;
+    }
+
+    for (const dir of entries) {
+      const base = path.join(root, dir);
+      if (process.platform === "win32") {
+        results.push(
+          path.join(base, "chrome-win64", "chrome.exe"),
+          path.join(base, "chrome-win", "chrome.exe"),
+        );
+        if (headless) {
+          results.push(
+            path.join(base, "chrome-headless-shell-win64", "chrome-headless-shell.exe"),
+            path.join(base, "chrome-headless-shell-win32", "chrome-headless-shell.exe"),
+          );
+        }
+      } else if (process.platform === "darwin") {
+        results.push(
+          path.join(base, "chrome-mac-arm64", "Google Chrome for Testing.app", "Contents", "MacOS", "Google Chrome for Testing"),
+          path.join(base, "chrome-mac-x64", "Google Chrome for Testing.app", "Contents", "MacOS", "Google Chrome for Testing"),
+          path.join(base, "chrome-mac", "Chromium.app", "Contents", "MacOS", "Chromium"),
+        );
+      } else {
+        results.push(
+          path.join(base, "chrome-linux64", "chrome"),
+          path.join(base, "chrome-linux", "chrome"),
+        );
+        if (headless) {
+          results.push(
+            path.join(base, "chrome-headless-shell-linux64", "chrome-headless-shell"),
+            path.join(base, "chrome-headless-shell-linux", "chrome-headless-shell"),
+          );
+        }
+      }
+    }
+  }
+
+  return results;
+}
+
+/**
+ * Resolve available Chrome / Edge / cached Chromium binaries across Windows,
  * macOS, and Linux, deduplicated and verified with `fs.existsSync`.
  */
 function findBrowserExecutables(headless: boolean): string[] {
   const candidates: string[] = [];
 
-  try {
-    const pwExe = chromium.executablePath();
-    if (pwExe) candidates.push(pwExe);
-  } catch {
-    // ignore when playwright executable metadata is unavailable
+  for (const envVar of ["ASTRA_BROWSER_PATH", "CHROME_PATH", "CHROMIUM_PATH"]) {
+    const customPath = process.env[envVar]?.trim();
+    if (customPath) candidates.push(customPath);
   }
+
+  candidates.push(...findPlaywrightCachedBrowsers(headless));
 
   if (process.platform === "win32") {
     const roots = [
@@ -361,7 +432,7 @@ export class BrowserService {
     const executables = findBrowserExecutables(headless);
     if (executables.length === 0) {
       throw new Error(
-        'No Chromium/Chrome/Edge executable found. Run "npx playwright install chromium" or install Chrome/Edge.',
+        'No Chromium/Chrome/Edge executable found. Install Chrome/Edge, set CHROME_PATH, or run "bunx playwright install chromium".',
       );
     }
 

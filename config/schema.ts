@@ -14,6 +14,8 @@ import type {
   PermissionAction,
   ProviderProfileConfig,
   ProviderType,
+  SafetyConfig,
+  ShellPolicyMode,
   ThinkingMode,
   ToolProfile,
 } from "./types.ts";
@@ -48,6 +50,7 @@ export const LOCAL_BACKENDS: LocalBackend[] = [
 ];
 export const TOOL_PROFILES: ToolProfile[] = ["auto", "full", "core"];
 export const THINKING_MODES: ThinkingMode[] = ["auto", "on", "off"];
+export const SHELL_POLICY_MODES: ShellPolicyMode[] = ["ask", "allow-readonly", "allow-all"];
 
 function isLocalProviderType(provider: unknown): provider is LocalBackend {
   return typeof provider === "string" && LOCAL_BACKENDS.includes(provider as LocalBackend);
@@ -106,6 +109,7 @@ export function validateConfig(config: AstraConfig): string[] {
 
   validateLocalLike(issues, "local", config.local, false);
   validateProfiles(issues, config.profiles);
+  validateSafety(issues, config.safety);
   validatePermission(issues, "permission", config.permission);
   validateAgents(issues, config.agent);
   validateCommands(issues, config.command);
@@ -236,6 +240,19 @@ function validateAgents(issues: string[], agents: AstraConfig["agent"]): void {
       issues.push(`"agent.${name}.steps" must be a positive integer.`);
     }
     validatePermission(issues, `agent.${name}.permission`, agent.permission);
+  }
+}
+
+function validateSafety(issues: string[], safety: SafetyConfig | undefined): void {
+  if (safety === undefined) return;
+  if (safety === null || typeof safety !== "object" || Array.isArray(safety)) {
+    issues.push(`"safety" must be an object.`);
+    return;
+  }
+  if (safety.shellPolicy !== undefined && !SHELL_POLICY_MODES.includes(safety.shellPolicy)) {
+    issues.push(
+      `"safety.shellPolicy" must be one of ${SHELL_POLICY_MODES.join(", ")} (got "${safety.shellPolicy}").`,
+    );
   }
 }
 

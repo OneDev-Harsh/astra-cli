@@ -175,7 +175,7 @@ export function createAgentTools(executor: ToolExecutor, hooks: AgentToolHooks =
                 command: z.string().min(1),
                 cwd: z.string().optional(),
             }),
-            execute: async ({ command, cwd }) => executor.runCommand(command, cwd),
+            execute: async ({ command, cwd }) => await executor.runCommand(command, cwd),
         }),
 
         run_background_command: tool({
@@ -184,7 +184,7 @@ export function createAgentTools(executor: ToolExecutor, hooks: AgentToolHooks =
                 command: z.string().min(1),
                 cwd: z.string().optional(),
             }),
-            execute: async ({ command, cwd }) => executor.runBackgroundCommand({ command, cwd }),
+            execute: async ({ command, cwd }) => await executor.runBackgroundCommand({ command, cwd }),
         }),
 
         execute_shell: tool({
@@ -200,7 +200,7 @@ export function createAgentTools(executor: ToolExecutor, hooks: AgentToolHooks =
             inputSchema: z.object({
                 filter: z.string().optional(),
             }),
-            execute: async ({ filter }) => executor.runTests(filter),
+            execute: async ({ filter }) => await executor.runTests(filter),
         }),
 
         run_test_file: tool({
@@ -208,19 +208,19 @@ export function createAgentTools(executor: ToolExecutor, hooks: AgentToolHooks =
             inputSchema: z.object({
                 path: z.string().min(1),
             }),
-            execute: async ({ path: p }) => executor.runTestFile(p),
+            execute: async ({ path: p }) => await executor.runTestFile(p),
         }),
 
         lint_project: tool({
             description: "Run the project's linter.",
             inputSchema: z.object({}),
-            execute: async () => executor.lintProject(),
+            execute: async () => await executor.lintProject(),
         }),
 
         format_project: tool({
             description: "Run the project's code formatter.",
             inputSchema: z.object({}),
-            execute: async () => executor.formatProject(),
+            execute: async () => await executor.formatProject(),
         }),
 
         // ── Git & Project Intelligence ──────────────────────────────────────

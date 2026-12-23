@@ -30,4 +30,5 @@ export {
   LOCAL_BACKENDS,
   TOOL_PROFILES,
   THINKING_MODES,
+  SHELL_POLICY_MODES,
 } from "./schema.ts";

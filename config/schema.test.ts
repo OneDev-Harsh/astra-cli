@@ -97,7 +97,13 @@ describe("validateConfig", () => {
       profiles: {
         broken: { provider: "unknown" },
       },
+      safety: {
+        shellPolicy: "yolo",
+      },
     } as unknown as AstraConfig);
+
+    expect(issues.some((i) => i.includes("safety.shellPolicy"))).toBe(true);
+    expect(validateConfig({ safety: { shellPolicy: "allow-readonly" } })).toEqual([]);
     expect(issues.some((i) => i.includes('"provider"'))).toBe(true);
     expect(issues.some((i) => i.includes("local.thinking"))).toBe(true);
     expect(issues.some((i) => i.includes("local.toolProfile"))).toBe(true);

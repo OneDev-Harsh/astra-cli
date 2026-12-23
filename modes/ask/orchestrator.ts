@@ -52,6 +52,18 @@ function createReadOnlyTools(executor: ToolExecutor) {
     };
 }
 
+export function createAskTools(
+    executor: ToolExecutor,
+    tracker: ActionTracker,
+    codebasePath: string,
+) {
+    return {
+        ...createReadOnlyTools(executor),
+        ...createWebTools(tracker),
+        ...createSessionTools(codebasePath),
+    };
+}
+
 function asMd(questions: string, answer: string): string {
     return `## Question\n\n${questions.trim()}\n\n## Answer\n\n${answer.trim()}\n`;
 }
@@ -174,11 +186,7 @@ export async function runAskMode(preCapturedGoal?: string) {
         const resolvedConfig = resolveProviderConfigSafe();
         const showReasoning = (resolvedConfig?.thinking ?? "auto") !== "off";
 
-        const rawTools = {
-            ...createReadOnlyTools(executor),
-            ...createWebTools(tracker),
-            ...createSessionTools(config.codebasePath),
-        };
+        const rawTools = createAskTools(executor, tracker, config.codebasePath);
         const tools = filterToolsForProfile(rawTools, resolvedConfig);
         const scopedContext = buildCompactContextSummary(contextSummary, resolvedConfig);
 

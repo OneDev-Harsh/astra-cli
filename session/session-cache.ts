@@ -218,6 +218,10 @@ function ensureExitFlushHook(): void {
 }
 
 export function getSessionStoreCache(indexFile: string, options?: CacheOptions): SessionStoreCache {
+  if (_instance && path.resolve(_instance["indexFile"]) !== path.resolve(indexFile)) {
+    _instance.flushSync();
+    _instance = null;
+  }
   if (!_instance) {
     _instance = new SessionStoreCache(indexFile, options);
     ensureExitFlushHook();

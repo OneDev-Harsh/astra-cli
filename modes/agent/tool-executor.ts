@@ -2,7 +2,14 @@ import fs, { existsSync, readFileSync } from "fs";
 import path from "path";
 import { homedir } from "os";
 import { spawnSync, spawn } from "child_process";
-import type { AgentConfig, ActionLog } from "./types";
+import type {
+  AgentConfig,
+  ActionLog,
+  ShellApprovalCallback,
+  ToolExecutorOptions,
+} from "./types";
+import type { ShellPolicyMode } from "../../config/index.ts";
+import { classifyShellCommand, resolveShellPolicy } from "./shell-policy.ts";
 import { ActionTracker } from "./action-tracker";
 import { ActionHistoryManager } from "../../session/action-history";
 import { getMostRecentSession } from "../../session/store";
@@ -141,12 +148,18 @@ export class ToolExecutor {
   private readonly norm = (rel: string) =>
     path.posix.normalize(rel.split(path.sep).join("/")).replace(/^\.\//, "");
   private readonly fileCache: FileContentCache;
+  private readonly approveShellCommand?: ShellApprovalCallback;
+  private readonly explicitShellPolicy?: ShellPolicyMode;
+  private readonly approvedShellCommands = new Set<string>();
 
   constructor(
     private readonly tracker: ActionTracker,
-    private readonly config: AgentConfig
+    private readonly config: AgentConfig,
+    opts: ToolExecutorOptions = {},
   ) {
     this.fileCache = new FileContentCache(200);
+    this.approveShellCommand = opts.approveShellCommand;
+    this.explicitShellPolicy = opts.shellPolicy;
   }
 
   /**
@@ -698,9 +711,103 @@ export class ToolExecutor {
     return result.stdout.trim();
   }
 
-  runCommand(command: string, cwd?: string) {
+  private async enforceShellPolicy(
+    command: string,
+    isBackground: boolean,
+    resolvedCwd: string,
+  ): Promise<{ allowed: true } | { allowed: false; message: string }> {
+    if (!this.config.tools.allowShellExecution) {
+      throw new Error("Shell execution disabled");
+    }
+
+    const classification = classifyShellCommand(command);
+    const toolName = isBackground ? "run_background_command" : "run_command";
+
+    const logDenied = (reason: string) => {
+      this.tracker.log({
+        type: "tool_execute",
+        path: "shell",
+        details: { command, toolName, error: reason },
+        status: "rejected",
+      });
+    };
+
+    if (classification.risk === "blocked") {
+      const msg = `Blocked dangerous command "${classification.normalizedCommand}": ${classification.reason}`;
+      logDenied(msg);
+      return { allowed: false, message: msg };
+    }
+
+    if (!isBackground && classification.risk === "safe_readonly") {
+      return { allowed: true };
+    }
+
+    const reason = isBackground
+      ? "Detached background processes require explicit approval."
+      : classification.reason;
+    const policy = this.explicitShellPolicy ?? resolveShellPolicy();
+
+    if (policy === "allow-all") {
+      return { allowed: true };
+    }
+
+    if (policy === "allow-readonly") {
+      const msg =
+        `Denied by shellPolicy="allow-readonly": "${classification.normalizedCommand}" (${reason}) ` +
+        `Use 'execute_shell' to queue it for approval review if needed.`;
+      logDenied(msg);
+      return { allowed: false, message: msg };
+    }
+
+    // policy === "ask"
+    if (this.approvedShellCommands.has(classification.normalizedCommand)) {
+      return { allowed: true };
+    }
+
+    if (!this.approveShellCommand) {
+      const msg =
+        `Shell execution denied (no interactive approver available for "${classification.normalizedCommand}": ${reason}). ` +
+        `Use 'execute_shell' to queue for explicit review or pass --shell-policy allow-all.`;
+      logDenied(msg);
+      return { allowed: false, message: msg };
+    }
+
+    const decision = await this.approveShellCommand({
+      command: classification.normalizedCommand,
+      isBackground,
+      cwd: resolvedCwd,
+      risk: "mutating",
+      reason,
+    });
+
+    if (decision === "allow_session") {
+      this.approvedShellCommands.add(classification.normalizedCommand);
+      return { allowed: true };
+    }
+
+    if (decision === "allow_once") {
+      return { allowed: true };
+    }
+
+    const msg =
+      `Command denied by user: "${classification.normalizedCommand}". ` +
+      `You may stage a shell command via 'execute_shell' for later approval instead.`;
+    logDenied(msg);
+    return { allowed: false, message: msg };
+  }
+
+  async runCommand(command: string, cwd?: string): Promise<{
+    exitCode: number | null;
+    stdout: string;
+    stderr: string;
+    denied?: boolean;
+  }> {
     if (!this.config.tools.allowShellExecution) throw new Error("Shell execution disabled");
     const resolvedCwd = cwd ? this.resolveSafe(cwd) : this.config.codebasePath;
+    const gate = await this.enforceShellPolicy(command, false, resolvedCwd);
+    if (!gate.allowed) {
+      return { exitCode: 1, stdout: "", stderr: gate.message, denied: true };
+    }
     const result = spawnSync(command, {
       cwd: resolvedCwd,
       shell: true,
@@ -710,9 +817,13 @@ export class ToolExecutor {
     return { exitCode: result.status, stdout: result.stdout, stderr: result.stderr };
   }
 
-  runBackgroundCommand(args: { command: string; cwd?: string }): string {
+  async runBackgroundCommand(args: { command: string; cwd?: string }): Promise<string> {
     if (!this.config.tools.allowShellExecution) throw new Error("Shell execution disabled");
     const resolvedCwd = args.cwd ? this.resolveSafe(args.cwd) : this.config.codebasePath;
+    const gate = await this.enforceShellPolicy(args.command, true, resolvedCwd);
+    if (!gate.allowed) {
+      return gate.message;
+    }
     const child = spawn(args.command, { cwd: resolvedCwd, shell: true, detached: true, stdio: "ignore" });
     child.unref();
     // Log as already executed so applyApprovedFromTracker() does not synchronously re-run a background daemon
@@ -809,27 +920,27 @@ export class ToolExecutor {
     return JSON.stringify(summary, null, 2);
   }
 
-  runTests(filter?: string): { exitCode: number | null; stdout: string; stderr: string } {
+  async runTests(filter?: string): Promise<{ exitCode: number | null; stdout: string; stderr: string; denied?: boolean }> {
     const pkg = getCachedPkg(this.config.codebasePath);
     const testCmd = pkg ? pkg.data.testRunner : "npm test";
     const cmd = filter ? `${testCmd} -- ${filter}` : testCmd;
     return this.runCommand(cmd);
   }
 
-  runTestFile(filePath: string): { exitCode: number | null; stdout: string; stderr: string } {
+  async runTestFile(filePath: string): Promise<{ exitCode: number | null; stdout: string; stderr: string; denied?: boolean }> {
     this.assertNotExcluded(filePath, "run_test_file");
     const pkg = getCachedPkg(this.config.codebasePath);
     const runner = pkg ? pkg.data.testRunner : "npx jest";
     return this.runCommand(`${runner} ${filePath}`);
   }
 
-  lintProject(): { exitCode: number | null; stdout: string; stderr: string } {
+  async lintProject(): Promise<{ exitCode: number | null; stdout: string; stderr: string; denied?: boolean }> {
     const pkg = getCachedPkg(this.config.codebasePath);
     const lintCmd = pkg ? pkg.data.lintCmd : "npx eslint .";
     return this.runCommand(lintCmd);
   }
 
-  formatProject(): { exitCode: number | null; stdout: string; stderr: string } {
+  async formatProject(): Promise<{ exitCode: number | null; stdout: string; stderr: string; denied?: boolean }> {
     const pkg = getCachedPkg(this.config.codebasePath);
     const fmtCmd = pkg ? pkg.data.fmtCmd : "npx prettier --write .";
     return this.runCommand(fmtCmd);
@@ -898,13 +1009,6 @@ export class ToolExecutor {
   getPlan(): string {
     if (!this.plan) return "(no active plan)";
     return JSON.stringify(this.plan, null, 2);
-  }
-
-  private applyChanges(): { errors: string[] } {
-    for (const action of this.tracker.getActions()) {
-      if (action.status === "pending") action.status = "approved";
-    }
-    return this.applyApprovedFromTracker();
   }
 
   workspaceContext() {

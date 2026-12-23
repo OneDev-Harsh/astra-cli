@@ -9,7 +9,7 @@ import { createAgentTools } from "../agent/agent-tools";
 import { stepCountIs, ToolLoopAgent } from "ai";
 import { getAgentModel, withAiRetry, getRetryConfig, resolveProviderConfigSafe } from "../../ai";
 import type { Plan, PlanStep } from "./types";
-import { runApprovalFlow } from "../agent/approval";
+import { createInteractiveShellApprover, runApprovalFlow } from "../agent/approval";
 import { withSpinner } from "../../tui/spinner";
 import type { SpinnerContext, LanguageModelUsage } from "../../tui/spinner";
 import {
@@ -158,7 +158,9 @@ export async function runPlanMode(preCapturedGoal?: string): Promise<void> {
 
     const config = defaultAgentConfig();
     const tracker = new ActionTracker();
-    const executor = new ToolExecutor(tracker, config);
+    const executor = new ToolExecutor(tracker, config, {
+        approveShellCommand: createInteractiveShellApprover(),
+    });
 
     try {
         const approveCreatedFile = async (filePath: string): Promise<string> => {

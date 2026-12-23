@@ -153,9 +153,12 @@ function decryptValue(encoded: string): string | null {
     const iv = Buffer.from(blob.iv, "hex");
     const tag = Buffer.from(blob.tag, "hex");
     const data = Buffer.from(blob.data, "hex");
+    if (salt.length !== SALT_LENGTH || iv.length !== IV_LENGTH || tag.length !== TAG_LENGTH) {
+      return null;
+    }
     const key = deriveKey(salt);
 
-    const decipher = createDecipheriv(ALGORITHM, key, iv);
+    const decipher = createDecipheriv(ALGORITHM, key, iv, { authTagLength: TAG_LENGTH });
     decipher.setAuthTag(tag);
     const decrypted = Buffer.concat([decipher.update(data), decipher.final()]);
 

@@ -57,6 +57,25 @@ export const defaultAgentConfig = (): AgentConfig => ({
     }
 })
 
+export interface ToolExecutorOptions {
+    approveShellCommand?: ShellApprovalCallback;
+    shellPolicy?: "ask" | "allow-readonly" | "allow-all";
+}
+
+export type ShellApprovalDecision = "allow_once" | "allow_session" | "deny";
+
+export interface ShellApprovalRequest {
+    command: string;
+    isBackground: boolean;
+    cwd: string;
+    risk: "mutating";
+    reason: string;
+}
+
+export type ShellApprovalCallback = (
+    req: ShellApprovalRequest,
+) => Promise<ShellApprovalDecision>;
+
 export function isMutationType(t: ActionType): boolean {
     return (
         t==='file_create' ||

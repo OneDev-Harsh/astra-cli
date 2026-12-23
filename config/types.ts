@@ -52,6 +52,13 @@ export type ToolProfile = "auto" | "full" | "core";
 
 export type ThinkingMode = "auto" | "on" | "off";
 
+export type ShellPolicyMode = "ask" | "allow-readonly" | "allow-all";
+
+export interface SafetyConfig {
+  /** Shell execution policy for run_command / run_background_command. */
+  shellPolicy?: ShellPolicyMode;
+}
+
 export interface LocalProviderConfig {
   backend?: LocalBackend;
   baseUrl?: string;
@@ -237,6 +244,8 @@ export interface AstraConfig {
   };
   /** Custom skill directories (migrated from SKILLS_DIRS). */
   skillsDirs?: string[];
+  /** Runtime safety guardrails (shell execution policy). */
+  safety?: SafetyConfig;
   experimental?: Record<string, unknown>;
 }
 
@@ -248,5 +257,8 @@ export const DEFAULT_CONFIG: AstraConfig = {
   retry: {
     agent: { enabled: true, maxRetries: 3, showProgress: true },
     multi: { enabled: true, maxRetries: 2, backoffMultiplier: 2 },
+  },
+  safety: {
+    shellPolicy: "ask",
   },
 };

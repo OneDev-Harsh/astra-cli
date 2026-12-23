@@ -12,7 +12,7 @@ import { ActionTracker } from "./agent/action-tracker";
 import { isBrowserAutomationRequest } from "./stream-helpers.ts";
 
 // Speed optimization: Local fast-path keyword evaluation rules
-function getFastPathIntent(goal: string): "agent" | "ask" | "plan" | "multi" | null {
+export function getFastPathIntent(goal: string): "agent" | "ask" | "plan" | "multi" | null {
     const clean = goal.toLowerCase().trim();
 
     if (

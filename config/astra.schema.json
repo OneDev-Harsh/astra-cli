@@ -241,6 +241,17 @@
       }
     },
     "skillsDirs": { "type": "array", "items": { "type": "string" } },
+    "safety": {
+      "type": "object",
+      "description": "Execution safety settings.",
+      "properties": {
+        "shellPolicy": {
+          "enum": ["ask", "allow-readonly", "allow-all"],
+          "description": "Controls confirmation for mutating shell commands executed via run_command/run_background_command."
+        }
+      },
+      "additionalProperties": true
+    },
     "experimental": {
       "type": "object",
       "additionalProperties": true

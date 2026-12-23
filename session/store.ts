@@ -95,8 +95,14 @@ export interface SessionStats {
 
 // ── Constants ──────────────────────────────────────────────────────────────
 
-const STORE_DIR = path.join(getConfigDir(), "sessions");
-const INDEX_FILE = path.join(STORE_DIR, "index.json");
+function getStoreDir(): string {
+  return path.join(getConfigDir(), "sessions");
+}
+
+function getIndexFile(): string {
+  return path.join(getStoreDir(), "index.json");
+}
+
 const MAX_SESSIONS = 100;
 const TRANSCRIPT_CAP = 60; // max messages kept inline
 const CURRENT_VERSION = 2;
@@ -104,8 +110,9 @@ const CURRENT_VERSION = 2;
 // ── Helpers ────────────────────────────────────────────────────────────────
 
 function ensureStoreDir(): void {
-  if (!fs.existsSync(STORE_DIR)) {
-    fs.mkdirSync(STORE_DIR, { recursive: true });
+  const dir = getStoreDir();
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
   }
 }
 
@@ -130,7 +137,7 @@ function atomicWrite(filePath: string, data: string): void {
 
 /** Get the singleton cache instance for the session store. */
 function cache() {
-  return getSessionStoreCache(INDEX_FILE);
+  return getSessionStoreCache(getIndexFile());
 }
 
 // ── Public API ─────────────────────────────────────────────────────────────
@@ -218,7 +225,7 @@ export function updateSession(
   c.updateEntry(id, { ...patch, updatedAt: now() });
 
   if (actions) {
-    const historyFile = path.join(STORE_DIR, `${id}.json`);
+    const historyFile = path.join(getStoreDir(), `${id}.json`);
     atomicWrite(historyFile, JSON.stringify(actions, null, 2));
   }
 
@@ -260,7 +267,7 @@ export function deleteSession(id: string): boolean {
   const c = cache();
   const result = c.removeEntry(id);
   try {
-    fs.unlinkSync(path.join(STORE_DIR, `${id}.json`));
+    fs.unlinkSync(path.join(getStoreDir(), `${id}.json`));
   } catch {
     /* ignore */
   }
@@ -271,9 +278,10 @@ export function clearAllSessions(): number {
   const c = cache();
   const index = c.getIndex();
   const count = index.sessions.length;
+  const storeDir = getStoreDir();
   for (const s of index.sessions) {
     try {
-      fs.unlinkSync(path.join(STORE_DIR, `${s.id}.json`));
+      fs.unlinkSync(path.join(storeDir, `${s.id}.json`));
     } catch {
       /* ignore */
     }
@@ -281,12 +289,12 @@ export function clearAllSessions(): number {
   // Reset the cache entirely
   c.invalidate();
   const fresh: SessionStoreIndex = { version: CURRENT_VERSION, sessions: [], maxSessions: MAX_SESSIONS };
-  atomicWrite(INDEX_FILE, JSON.stringify(fresh, null, 2));
+  atomicWrite(getIndexFile(), JSON.stringify(fresh, null, 2));
   return count;
 }
 
 export function readSessionActions(id: string): ActionLog[] {
-  const historyFile = path.join(STORE_DIR, `${id}.json`);
+  const historyFile = path.join(getStoreDir(), `${id}.json`);
   if (!fs.existsSync(historyFile)) return [];
   try {
     return JSON.parse(fs.readFileSync(historyFile, "utf8"));

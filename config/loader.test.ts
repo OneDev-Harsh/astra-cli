@@ -9,7 +9,6 @@ import {
   getConfigDir,
   getConfigSources,
   getGlobalConfigPath,
-  loadConfig,
   migrateLegacyEnv,
   parseConfigText,
   parseDotEnv,

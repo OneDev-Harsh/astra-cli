@@ -11,8 +11,7 @@ import {
     resolveProviderConfigSafe,
     withAiRetry,
 } from "../../ai";
-import { renderTerminalMarkdown } from "../../tui/terminal-md";
-import { runApprovalFlow } from "./approval";
+import { createInteractiveShellApprover, runApprovalFlow } from "./approval";
 import { withSpinner } from "../../tui/spinner";
 import type { SpinnerContext, LanguageModelUsage } from "../../tui/spinner";
 import {
@@ -204,7 +203,9 @@ export async function runAgentMode(preCapturedGoal?: string) {
 
         const config = defaultAgentConfig();
         const tracker = new ActionTracker();
-        const executor = new ToolExecutor(tracker, config);
+        const executor = new ToolExecutor(tracker, config, {
+            approveShellCommand: createInteractiveShellApprover(),
+        });
 
         const approveCreatedFile = async (filePath: string): Promise<string> => {
             const ok = await runApprovalFlow(tracker, {

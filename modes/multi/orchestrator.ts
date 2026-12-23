@@ -14,6 +14,7 @@ import { MultiAgentOrchestrator } from "./multi-agent-orchestrator";
 import { WorkflowBuilder, WorkflowTemplates } from "./workflow-builder";
 import type { MultiAgentWorkflow } from "./types";
 import { composeBeforeAfter, formatPatch } from "../agent/diff-view";
+import { createInteractiveShellApprover } from "../agent/approval";
 import { renderTerminalMarkdown } from "../../tui/terminal-md";
 import { withSpinner } from "../../tui/spinner";
 import type { ActionLog } from "../agent/types";
@@ -28,7 +29,7 @@ interface ReviewGroup {
   patch: string | null;
 }
 
-function groupPendingByAgent(agentId: string, pending: ActionLog[]): ReviewGroup[] {
+function groupPendingByAgent(pending: ActionLog[]): ReviewGroup[] {
   const byPath = new Map<string, ActionLog[]>();
   const shells: ActionLog[] = [];
 
@@ -216,7 +217,10 @@ export async function runMultiAgentMode(preCapturedGoal?: string): Promise<void>
     goal: finalGoal,
   });
 
-  const orchestrator = new MultiAgentOrchestrator(workflow, { quiet: true });
+  const orchestrator = new MultiAgentOrchestrator(workflow, {
+    quiet: true,
+    approveShellCommand: createInteractiveShellApprover(),
+  });
 
   try {
     await withSpinner(
@@ -369,7 +373,7 @@ async function runMultiAgentApprovalFlow(orchestrator: MultiAgentOrchestrator): 
       if (pending.length === 0) continue;
 
       console.log(chalk.bold(`\n🤖 Agent: ${agentId} (${pending.length} change(s))`));
-      const groups = groupPendingByAgent(agentId, pending);
+      const groups = groupPendingByAgent(pending);
 
       for (const g of groups) {
         while (true) {
@@ -447,12 +451,6 @@ function displayExecutionResults(orchestrator: MultiAgentOrchestrator): void {
   console.log(`Completed Steps: ${chalk.green(String(summary.poolStats.completedAgents))}`);
   console.log(`Completion Accuracy: ${chalk.cyan(`${summary.poolStats.completionPercentage}%`)}`);
 }
-
-const orchestrationLogger = {
-  debug: (msg: string) => {
-    if (process.env.DEBUG) console.log(chalk.dim(`[DEBUG] ${msg}`));
-  },
-};
 
 export default {
   runMultiAgentMode,

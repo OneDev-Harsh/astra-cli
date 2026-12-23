@@ -1,6 +1,6 @@
 import chalk from "chalk";
 import type { ActionTracker } from "../modes/agent/action-tracker";
-import type { SessionMode, SessionEntry, TranscriptMessage } from "./store";
+import type { SessionMode, SessionEntry } from "./store";
 import {
   listSessions,
   getSession,
@@ -11,7 +11,7 @@ import {
   appendTranscript,
   flushSessionStore,
 } from "./store";
-import { captureSessionContext, buildContextSummary } from "./session-context";
+import { buildContextSummary } from "./session-context";
 import { ActionHistoryManager } from "./action-history";
 import { ProjectContextLoader } from "./project-context";
 
