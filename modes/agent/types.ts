@@ -8,6 +8,22 @@ export type ActionType =
 
 export type ActionStatus = 'pending' | 'executed' | 'approved' | 'rejected'
 
+export interface DocumentChangeSummary {
+    format: string;
+    structure?: string;
+    changes?: string[];
+}
+
+export interface StagedBinaryEntry {
+    bytes: Uint8Array;
+    mediaType: string;
+    summary: DocumentChangeSummary;
+    byteSizeBefore?: number;
+    sha256Before?: string;
+    sha256After: string;
+    actionType: 'file_create' | 'file_modify';
+}
+
 export interface ActionLog {
     id: string;
     timestamp: Date;
@@ -20,6 +36,16 @@ export interface ActionLog {
         toolResult?: string;
         error?: string;
         command?: string;
+        isBinary?: boolean;
+        mediaType?: string;
+        binaryFormat?: string;
+        binaryStructure?: string;
+        binaryChanges?: string[];
+        binarySummary?: string;
+        byteSizeBefore?: number;
+        byteSizeAfter?: number;
+        sha256Before?: string;
+        sha256After?: string;
     };
     status: ActionStatus;
     userApproved?: boolean;
@@ -60,6 +86,7 @@ export const defaultAgentConfig = (): AgentConfig => ({
 export interface ToolExecutorOptions {
     approveShellCommand?: ShellApprovalCallback;
     shellPolicy?: "ask" | "allow-readonly" | "allow-all";
+    maxBinaryFileBytes?: number;
 }
 
 export type ShellApprovalDecision = "allow_once" | "allow_session" | "deny";

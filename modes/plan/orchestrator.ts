@@ -6,6 +6,7 @@ import { defaultAgentConfig } from "../agent/types";
 import { ActionTracker } from "../agent/action-tracker";
 import { ToolExecutor } from "../agent/tool-executor";
 import { createAgentTools } from "../agent/agent-tools";
+import { createDocumentTools, DOCUMENT_AUTOMATION_INSTRUCTION } from "../agent/document-tools";
 import { stepCountIs, ToolLoopAgent } from "ai";
 import { getAgentModel, withAiRetry, getRetryConfig, resolveProviderConfigSafe } from "../../ai";
 import type { Plan, PlanStep } from "./types";
@@ -18,6 +19,7 @@ import {
     filterToolsForProfile,
     getLocalToolProfileNotice,
     isBrowserAutomationRequest,
+    isDocumentRequest,
     streamAgentResponse,
 } from "../stream-helpers.ts";
 import {
@@ -63,11 +65,21 @@ function getToolDetailsString(toolName: string, input: any): string {
 
     switch (toolName) {
         case "read_file": return targetPath ? `reading ${chalk.yellow(targetPath)}` : "";
+        case "inspect_document": return targetPath ? `inspecting document ${chalk.yellow(targetPath)}` : "";
+        case "read_document": return targetPath ? `reading document ${chalk.yellow(targetPath)}` : "";
         case "create_file": return targetPath ? `creating ${chalk.green(targetPath)}` : "";
+        case "create_word_doc":
+        case "create_excel_workbook":
+        case "create_presentation":
+        case "create_pdf_doc": return targetPath ? `creating document ${chalk.green(targetPath)}` : "";
         case "modify_file":
         case "replace_in_file":
         case "append_to_file":
         case "insert_at_line": return targetPath ? `modifying ${chalk.yellow(targetPath)}` : "";
+        case "edit_word_doc":
+        case "edit_excel_workbook":
+        case "edit_presentation":
+        case "edit_pdf_doc": return targetPath ? `editing document ${chalk.yellow(targetPath)}` : "";
         case "delete_file": return targetPath ? `deleting ${chalk.red(targetPath)}` : "";
         case "create_folder": return targetPath ? `creating directory ${chalk.green(targetPath)}` : "";
         case "run_command":
@@ -287,11 +299,15 @@ export async function runPlanMode(preCapturedGoal?: string): Promise<void> {
 
         const resolvedConfig = resolveProviderConfigSafe();
         const isBrowserRequest = isBrowserAutomationRequest(plan.goal);
+        const isDocRequest = isDocumentRequest(plan.goal);
         const includeBrowserTools =
             (resolvedConfig?.resolvedToolProfile ?? "full") === "full" || isBrowserRequest;
+        const includeDocTools =
+            (resolvedConfig?.resolvedToolProfile ?? "full") === "full" || isDocRequest;
         const showReasoning = (resolvedConfig?.thinking ?? "auto") !== "off";
         const profileNotice = getLocalToolProfileNotice(resolvedConfig, {
             browserToolsEnabled: isBrowserRequest && (resolvedConfig?.resolvedToolProfile ?? "full") === "core",
+            documentToolsEnabled: isDocRequest && (resolvedConfig?.resolvedToolProfile ?? "full") === "core",
         });
 
         const rawTools = {
@@ -300,6 +316,12 @@ export async function runPlanMode(preCapturedGoal?: string): Promise<void> {
                 afterQueueComponentInstall: approveComponentInstall,
                 afterMutation: approveMutation,
             }),
+            ...(includeDocTools
+                ? createDocumentTools(executor, {
+                      afterCreateFile: approveCreatedFile,
+                      afterMutation: approveMutation,
+                  })
+                : {}),
             ...createWebTools(tracker),
             ...createSessionTools(config.codebasePath),
             ...dynamicMcpTools,
@@ -307,6 +329,7 @@ export async function runPlanMode(preCapturedGoal?: string): Promise<void> {
         };
         const tools = filterToolsForProfile(rawTools, resolvedConfig, {
             isBrowserRequest,
+            isDocumentRequest: isDocRequest,
             dynamicMcpNames: Object.keys(dynamicMcpTools),
         });
         const scopedContext = buildCompactContextSummary(contextSummary, resolvedConfig);
@@ -316,6 +339,7 @@ export async function runPlanMode(preCapturedGoal?: string): Promise<void> {
             `Workspace root: ${config.codebasePath}`,
             "All mutations are staged until approval.",
             includeBrowserTools ? BROWSER_AUTOMATION_INSTRUCTION : "",
+            includeDocTools ? DOCUMENT_AUTOMATION_INSTRUCTION : "",
             customAstraInstruction,
         ]
             .filter(Boolean)

@@ -1,11 +1,14 @@
 import fs, { existsSync, readFileSync } from "fs";
 import path from "path";
 import { homedir } from "os";
+import { createHash } from "crypto";
 import { spawnSync, spawn } from "child_process";
 import type {
   AgentConfig,
   ActionLog,
+  DocumentChangeSummary,
   ShellApprovalCallback,
+  StagedBinaryEntry,
   ToolExecutorOptions,
 } from "./types";
 import type { ShellPolicyMode } from "../../config/index.ts";
@@ -26,6 +29,24 @@ const TEXT_EXT = new Set([
 function isProbablyTextFile(filePath: string): boolean {
   const ext = path.extname(filePath).toLowerCase();
   return TEXT_EXT.has(ext) || ext === "";
+}
+
+const BINARY_DOCUMENT_EXTS = new Set([".docx", ".xlsx", ".pptx", ".pdf"]);
+const DEFAULT_MAX_BINARY_FILE_BYTES = 50 * 1024 * 1024;
+
+export function isBinaryDocumentPath(filePath: string): boolean {
+  return BINARY_DOCUMENT_EXTS.has(path.extname(filePath).toLowerCase());
+}
+
+function sha256Hex(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function formatBinarySummaryText(summary: DocumentChangeSummary): string {
+  const parts: string[] = [summary.format];
+  if (summary.structure) parts.push(summary.structure);
+  if (summary.changes?.length) parts.push(summary.changes.join("; "));
+  return parts.join(" — ");
 }
 
 // ── Package.json cache (shared across all executors in same workspace) ─────
@@ -143,6 +164,8 @@ class FileContentCache {
 
 export class ToolExecutor {
   private overlay = new Map<string, string>();
+  private binaryOverlay = new Map<string, StagedBinaryEntry>();
+  private binarySnapshotByActionId = new Map<string, StagedBinaryEntry>();
   private deleted = new Set<string>();
   private appliedActionIds = new Set<string>();
   private readonly norm = (rel: string) =>
@@ -151,6 +174,7 @@ export class ToolExecutor {
   private readonly approveShellCommand?: ShellApprovalCallback;
   private readonly explicitShellPolicy?: ShellPolicyMode;
   private readonly approvedShellCommands = new Set<string>();
+  private readonly maxBinaryFileBytes: number;
 
   constructor(
     private readonly tracker: ActionTracker,
@@ -160,6 +184,7 @@ export class ToolExecutor {
     this.fileCache = new FileContentCache(200);
     this.approveShellCommand = opts.approveShellCommand;
     this.explicitShellPolicy = opts.shellPolicy;
+    this.maxBinaryFileBytes = opts.maxBinaryFileBytes ?? DEFAULT_MAX_BINARY_FILE_BYTES;
   }
 
   /**
@@ -242,6 +267,177 @@ export class ToolExecutor {
     }
   }
 
+  private assertNotBinaryPath(rel: string, op: string): void {
+    const key = this.norm(rel);
+    if (isBinaryDocumentPath(rel) || this.binaryOverlay.has(key)) {
+      throw new Error(
+        `${op}: Cannot use UTF-8 text tool on binary Office/PDF file "${rel}". Use 'inspect_document', 'read_document', or document creation/editing tools instead.`,
+      );
+    }
+  }
+
+  resolveWorkspaceFile(rel: string, op = "document_path"): string {
+    this.assertNotExcluded(rel, op);
+    return this.resolveSafe(rel);
+  }
+
+  hasStagedBinary(rel: string): boolean {
+    const key = this.norm(rel);
+    return !this.deleted.has(key) && this.binaryOverlay.has(key);
+  }
+
+  getStagedBinary(rel: string): StagedBinaryEntry | undefined {
+    const key = this.norm(rel);
+    if (this.deleted.has(key)) return undefined;
+    return this.binaryOverlay.get(key);
+  }
+
+  readBinaryFile(rel: string): { bytes: Uint8Array; fromOverlay: boolean; sourcePath: string } {
+    this.assertNotExcluded(rel, "read_binary");
+    const key = this.norm(rel);
+    const abs = this.resolveSafe(rel);
+
+    if (this.deleted.has(key)) {
+      throw new Error(`File not found: ${rel}`);
+    }
+
+    const staged = this.binaryOverlay.get(key);
+    if (staged) {
+      return {
+        bytes: new Uint8Array(staged.bytes),
+        fromOverlay: true,
+        sourcePath: abs,
+      };
+    }
+
+    if (!existsSync(abs)) {
+      throw new Error(`File not found: ${rel}`);
+    }
+    const stat = fs.statSync(abs);
+    if (!stat.isFile()) {
+      throw new Error(`File not found: ${rel}`);
+    }
+    if (stat.size > this.maxBinaryFileBytes) {
+      throw new Error(
+        `Binary file "${rel}" (${stat.size} bytes) exceeds maximum supported size limit (${this.maxBinaryFileBytes} bytes).`,
+      );
+    }
+    const buf = fs.readFileSync(abs);
+    return {
+      bytes: new Uint8Array(buf),
+      fromOverlay: false,
+      sourcePath: abs,
+    };
+  }
+
+  stageBinaryFile(
+    rel: string,
+    bytes: Uint8Array,
+    options: {
+      mediaType: string;
+      summary: DocumentChangeSummary;
+      operation?: "create" | "modify";
+    },
+  ): string {
+    this.assertNotExcluded(rel, "stage_binary");
+    const key = this.norm(rel);
+    const abs = this.resolveSafe(rel);
+
+    if (bytes.byteLength > this.maxBinaryFileBytes) {
+      throw new Error(
+        `Generated binary output for "${rel}" (${bytes.byteLength} bytes) exceeds maximum limit (${this.maxBinaryFileBytes} bytes).`,
+      );
+    }
+
+    const existsInBinaryOverlay = this.binaryOverlay.has(key) && !this.deleted.has(key);
+    const existsInTextOverlay = this.overlay.has(key) && !this.deleted.has(key);
+    const existsOnDisk = existsSync(abs) && !this.deleted.has(key);
+    const existsEffective = existsInBinaryOverlay || existsInTextOverlay || existsOnDisk;
+
+    if (options.operation === "create") {
+      if (!this.config.tools.allowFileCreation) {
+        throw new Error("File creation disabled");
+      }
+      if (existsEffective) {
+        throw new Error(`Document already exists at "${rel}". Use an edit_* document tool to modify it instead.`);
+      }
+    } else if (options.operation === "modify") {
+      if (!this.config.tools.allowFileModification) {
+        throw new Error("File modification disabled");
+      }
+      if (!existsEffective) {
+        throw new Error(`Document not found: ${rel}`);
+      }
+    } else if (existsEffective) {
+      if (!this.config.tools.allowFileModification) {
+        throw new Error("File modification disabled");
+      }
+    } else if (!this.config.tools.allowFileCreation) {
+      throw new Error("File creation disabled");
+    }
+
+    let byteSizeBefore: number | undefined;
+    let sha256Before: string | undefined;
+
+    if (existsInBinaryOverlay) {
+      const prev = this.binaryOverlay.get(key)!;
+      byteSizeBefore = prev.bytes.byteLength;
+      sha256Before = prev.sha256After;
+    } else if (existsOnDisk) {
+      const stat = fs.statSync(abs);
+      if (stat.isFile()) {
+        if (stat.size > this.maxBinaryFileBytes) {
+          throw new Error(
+            `Existing file "${rel}" exceeds maximum binary size limit (${this.maxBinaryFileBytes} bytes).`,
+          );
+        }
+        const diskBytes = fs.readFileSync(abs);
+        byteSizeBefore = diskBytes.byteLength;
+        sha256Before = sha256Hex(diskBytes);
+      }
+    }
+
+    const storedBytes = new Uint8Array(bytes);
+    const sha256After = sha256Hex(storedBytes);
+    const actionType: "file_create" | "file_modify" = existsEffective ? "file_modify" : "file_create";
+
+    this.deleted.delete(key);
+    this.overlay.delete(key);
+
+    const entry: StagedBinaryEntry = {
+      bytes: storedBytes,
+      mediaType: options.mediaType,
+      summary: options.summary,
+      byteSizeBefore,
+      sha256Before,
+      sha256After,
+      actionType,
+    };
+
+    const action = this.tracker.log({
+      type: actionType,
+      path: key,
+      details: {
+        isBinary: true,
+        mediaType: options.mediaType,
+        binaryFormat: options.summary.format,
+        binaryStructure: options.summary.structure,
+        binaryChanges: options.summary.changes,
+        binarySummary: formatBinarySummaryText(options.summary),
+        byteSizeBefore,
+        byteSizeAfter: storedBytes.byteLength,
+        sha256Before,
+        sha256After,
+      },
+      status: "pending",
+    });
+
+    this.binaryOverlay.set(key, entry);
+    this.binarySnapshotByActionId.set(action.id, entry);
+
+    return `${actionType === "file_create" ? "Staged new binary document" : "Staged binary document update"}: ${key} (${storedBytes.byteLength} bytes)`;
+  }
+
   getEffectiveText(rel: string): string | undefined {
     const key = this.norm(rel);
     if (this.deleted.has(key)) return undefined;
@@ -268,6 +464,7 @@ export class ToolExecutor {
 
   readFile(rel: string): string {
     this.assertNotExcluded(rel, "read_file");
+    this.assertNotBinaryPath(rel, "read_file");
     const key = this.norm(rel);
 
     // Check staged deletions and staged overlay before touching disk/cache
@@ -319,9 +516,10 @@ export class ToolExecutor {
   createFile(rel: string, content: string): string {
     if (!this.config.tools.allowFileCreation) throw new Error("File creation disabled");
     this.assertNotExcluded(rel, "create_file");
+    this.assertNotBinaryPath(rel, "create_file");
     const key = this.norm(rel);
     const abs = this.resolveSafe(rel);
-    if ((fs.existsSync(abs) || this.overlay.has(key)) && !this.deleted.has(key)) {
+    if ((fs.existsSync(abs) || this.overlay.has(key) || this.binaryOverlay.has(key)) && !this.deleted.has(key)) {
       throw new Error(`create_file: already exists: ${rel}`);
     }
     this.deleted.delete(key);
@@ -338,6 +536,7 @@ export class ToolExecutor {
   modifyFile(rel: string, content: string): string {
     if (!this.config.tools.allowFileModification) throw new Error("File modification disabled");
     this.assertNotExcluded(rel, "modify_file");
+    this.assertNotBinaryPath(rel, "modify_file");
     const before = this.getEffectiveText(rel);
     if (before === undefined) throw new Error(`modify_file: file not found: ${rel}`);
     const key = this.norm(rel);
@@ -354,9 +553,48 @@ export class ToolExecutor {
   deleteFile(rel: string): string {
     if (!this.config.tools.allowFileModification) throw new Error("File deletion disabled");
     this.assertNotExcluded(rel, "delete_file");
+    const key = this.norm(rel);
+
+    if (this.binaryOverlay.has(key) || isBinaryDocumentPath(rel)) {
+      if (this.deleted.has(key)) throw new Error(`delete_file: file not found: ${rel}`);
+      const stagedBin = this.binaryOverlay.get(key);
+      const abs = this.resolveSafe(rel);
+      let byteSizeBefore = stagedBin?.bytes.byteLength;
+      let sha256Before = stagedBin?.sha256After;
+      let mediaType = stagedBin?.mediaType;
+      let binaryFormat = stagedBin?.summary.format;
+
+      if (!stagedBin) {
+        if (!existsSync(abs)) throw new Error(`delete_file: file not found: ${rel}`);
+        const stat = fs.statSync(abs);
+        if (!stat.isFile()) throw new Error(`delete_file: file not found: ${rel}`);
+        byteSizeBefore = stat.size;
+        if (stat.size <= this.maxBinaryFileBytes) {
+          sha256Before = sha256Hex(fs.readFileSync(abs));
+        }
+        binaryFormat = path.extname(rel).toUpperCase().slice(1);
+      }
+
+      this.binaryOverlay.delete(key);
+      this.overlay.delete(key);
+      this.deleted.add(key);
+      this.tracker.log({
+        type: "file_delete",
+        path: key,
+        details: {
+          isBinary: true,
+          mediaType,
+          binaryFormat,
+          byteSizeBefore,
+          sha256Before,
+        },
+        status: "pending",
+      });
+      return `Staged delete: ${key}`;
+    }
+
     const before = this.getEffectiveText(rel);
     if (before === undefined) throw new Error(`delete_file: file not found: ${rel}`);
-    const key = this.norm(rel);
     this.overlay.delete(key);
     this.deleted.add(key);
     this.tracker.log({
@@ -557,6 +795,7 @@ export class ToolExecutor {
     const result: Record<string, string> = {};
     for (const rel of paths) {
       this.assertNotExcluded(rel, "read_multiple_files");
+      this.assertNotBinaryPath(rel, "read_multiple_files");
       const key = this.norm(rel);
 
       if (this.deleted.has(key)) {
@@ -610,6 +849,7 @@ export class ToolExecutor {
     if (!this.config.tools.allowFileModification) throw new Error("File modification disabled");
     if (!search) throw new Error("replace_in_file: search string cannot be empty");
     this.assertNotExcluded(rel, "replace_in_file");
+    this.assertNotBinaryPath(rel, "replace_in_file");
     const before = this.getEffectiveText(rel);
     if (before === undefined) throw new Error(`File not found: ${rel}`);
     if (!before.includes(search)) throw new Error(`Search text not found in ${rel}`);
@@ -624,6 +864,7 @@ export class ToolExecutor {
   appendToFile(rel: string, content: string): string {
     if (!this.config.tools.allowFileModification) throw new Error("File modification disabled");
     this.assertNotExcluded(rel, "append_to_file");
+    this.assertNotBinaryPath(rel, "append_to_file");
     const before = this.getEffectiveText(rel);
     if (before === undefined) throw new Error(`File not found: ${rel}`);
     const after = before + content;
@@ -636,6 +877,7 @@ export class ToolExecutor {
   insertAtLine(rel: string, line: number, content: string): string {
     if (!this.config.tools.allowFileModification) throw new Error("File modification disabled");
     this.assertNotExcluded(rel, "insert_at_line");
+    this.assertNotBinaryPath(rel, "insert_at_line");
     const before = this.getEffectiveText(rel);
     if (before === undefined) throw new Error(`File not found: ${rel}`);
     const lines = before.split("\n");
@@ -655,6 +897,7 @@ export class ToolExecutor {
   discardStagedPath(rel: string): void {
     const key = this.norm(rel);
     this.overlay.delete(key);
+    this.binaryOverlay.delete(key);
     this.deleted.delete(key);
 
     // Rebuild overlay/deleted state for `key` from any remaining non-rejected actions
@@ -670,12 +913,19 @@ export class ToolExecutor {
 
     for (const action of remaining) {
       if (action.type === "file_create" || action.type === "file_modify") {
-        if (action.details.after !== undefined) {
+        if (action.details.isBinary) {
+          const snap = this.binarySnapshotByActionId.get(action.id);
+          if (snap) {
+            this.deleted.delete(key);
+            this.binaryOverlay.set(key, snap);
+          }
+        } else if (action.details.after !== undefined) {
           this.deleted.delete(key);
           this.overlay.set(key, action.details.after);
         }
       } else if (action.type === "file_delete") {
         this.overlay.delete(key);
+        this.binaryOverlay.delete(key);
         this.deleted.add(key);
       }
     }
@@ -683,6 +933,8 @@ export class ToolExecutor {
 
   discardChanges(): string {
     this.overlay.clear();
+    this.binaryOverlay.clear();
+    this.binarySnapshotByActionId.clear();
     this.deleted.clear();
     this.appliedActionIds.clear();
     this.fileCache.clear();
@@ -1137,10 +1389,31 @@ export class ToolExecutor {
       const a = ops[ops.length - 1];
       if (!a) continue;
       try {
+        const isBinaryOp = ops.some((op) => op.details.isBinary);
         if (a.type === "file_delete") {
           const target = this.resolveSafe(p);
           fs.rmSync(target, { force: true });
           this.fileCache.clear();
+        } else if (isBinaryOp) {
+          const stagedEntry =
+            this.binarySnapshotByActionId.get(a.id) ?? this.binaryOverlay.get(p);
+          if (!stagedEntry) {
+            throw new Error(`Missing staged binary payload for ${p}`);
+          }
+          const target = this.resolveSafe(p);
+          fs.mkdirSync(path.dirname(target), { recursive: true });
+          const tmp = `${target}.tmp_${process.pid}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+          try {
+            fs.writeFileSync(tmp, stagedEntry.bytes);
+            fs.renameSync(tmp, target);
+          } catch (writeErr) {
+            try {
+              if (fs.existsSync(tmp)) fs.rmSync(tmp, { force: true });
+            } catch {
+              // ignore cleanup failure
+            }
+            throw writeErr;
+          }
         } else {
           const target = this.resolveSafe(p);
           fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -1150,6 +1423,7 @@ export class ToolExecutor {
         
         for (const op of ops) {
           this.appliedActionIds.add(op.id);
+          this.binarySnapshotByActionId.delete(op.id);
           successfullyAppliedActions.push(op);
         }
         this.discardStagedPath(p);

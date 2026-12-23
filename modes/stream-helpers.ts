@@ -29,7 +29,7 @@ const CORE_UI_TOOL_NAMES = new Set([
   "fetch_premium_ui_component",
 ]);
 
-export const CORE_BROWSER_TOOL_NAMES = new Set([
+const CORE_BROWSER_TOOL_NAMES = new Set([
   "browser_navigate",
   "browser_snapshot",
   "browser_get_text",
@@ -41,6 +41,21 @@ export const CORE_BROWSER_TOOL_NAMES = new Set([
   "browser_take_screenshot",
   "browser_close",
 ]);
+
+export const DOCUMENT_TOOL_NAMES = new Set([
+  "inspect_document",
+  "read_document",
+  "create_word_doc",
+  "edit_word_doc",
+  "create_excel_workbook",
+  "edit_excel_workbook",
+  "create_presentation",
+  "edit_presentation",
+  "create_pdf_doc",
+  "edit_pdf_doc",
+]);
+
+export { CORE_BROWSER_TOOL_NAMES };
 
 export const BROWSER_AUTOMATION_INSTRUCTION =
   "BROWSER AUTOMATION ENABLED: You have live Playwright browser tools " +
@@ -87,6 +102,44 @@ export function isBrowserAutomationRequest(goal: string): boolean {
   }
 
   return false;
+}
+
+/**
+ * Detect whether a prompt involves reading, inspecting, creating, or editing
+ * Word (.docx), Excel (.xlsx), PowerPoint (.pptx), or PDF (.pdf) documents
+ * without false-triggering on code filenames like `pdf-engine.ts` or `document-tools.ts`.
+ */
+export function isDocumentRequest(goal: string): boolean {
+  const clean = goal.trim();
+  if (!clean) return false;
+
+  if (
+    /(?:^|[\s"'`(\[/\\])[a-zA-Z0-9_.\-]+\.(?:docx|xlsx|pptx|pdf)(?=$|[\s"'`),:;?!\]]|\.(?:$|\s))/i.test(
+      clean,
+    )
+  ) {
+    return true;
+  }
+
+  if (
+    /(?<![./_-])\b(?:powerpoint|presentation|slide\s+deck|slides|ppt|pptx|word\s+doc(?:ument)?|docx|excel|spreadsheet|workbook|xlsx|pdf|acroform|fill\s+(?:out\s+)?(?:the\s+)?form)\b(?![./_-])/i.test(
+      clean,
+    )
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Distinguish document creation/modification requests from read-only inspection/summarization.
+ */
+export function isDocumentMutationRequest(goal: string): boolean {
+  if (!isDocumentRequest(goal)) return false;
+  return /\b(?:create|make|build|generate|write|edit|update|modify|replace|merge|split|extract|delete|remove|reorder|rotate|watermark|fill|flatten|append|insert|add|draft|prepare|design|export|convert|turn\s+into)\b/i.test(
+    goal,
+  );
 }
 
 function getCoreToolOutputLimit(resolved: ResolvedProviderConfig): number {
@@ -142,6 +195,7 @@ export function filterToolsForProfile<T extends Record<string, any>>(
   options?: {
     isUiRequest?: boolean;
     isBrowserRequest?: boolean;
+    isDocumentRequest?: boolean;
     dynamicMcpNames?: Iterable<string>;
   },
 ): T {
@@ -158,7 +212,8 @@ export function filterToolsForProfile<T extends Record<string, any>>(
       CORE_CODING_TOOL_NAMES.has(name) ||
       dynamicNames.has(name) ||
       (options?.isUiRequest && CORE_UI_TOOL_NAMES.has(name)) ||
-      (options?.isBrowserRequest && CORE_BROWSER_TOOL_NAMES.has(name))
+      (options?.isBrowserRequest && CORE_BROWSER_TOOL_NAMES.has(name)) ||
+      (options?.isDocumentRequest && DOCUMENT_TOOL_NAMES.has(name))
     ) {
       filtered[name] = wrapCoreToolWithBudget(toolDef, maxToolChars);
     }
@@ -285,17 +340,25 @@ export async function streamAgentResponse(
  */
 export function getLocalToolProfileNotice(
   resolved?: ResolvedProviderConfig | null,
-  options?: { browserToolsEnabled?: boolean },
+  options?: { browserToolsEnabled?: boolean; documentToolsEnabled?: boolean },
 ): string | null {
   if (!resolved || !isLocalProvider(resolved.provider)) return null;
   if (resolved.resolvedToolProfile !== "core") return null;
-  if (options?.browserToolsEnabled) {
+  if (options?.browserToolsEnabled && !options?.documentToolsEnabled) {
     return chalk.dim(
       "  ℹ Using 'core' tool profile with essential browser automation tools enabled (pass --tool-profile full for all tools).",
     );
   }
+  const extras: string[] = [];
+  if (options?.browserToolsEnabled) extras.push("essential browser automation tools");
+  if (options?.documentToolsEnabled) extras.push("document tools");
+  if (extras.length > 0) {
+    return chalk.dim(
+      `  ℹ Using 'core' tool profile with ${extras.join(" & ")} enabled (pass --tool-profile full for all tools).`,
+    );
+  }
   return chalk.dim(
-    "  ℹ Using 'core' tool profile for local model (essential coding tools; ask to use browser or pass --tool-profile full for all tools).",
+    "  ℹ Using 'core' tool profile for local model (essential coding tools; ask to use browser/docs or pass --tool-profile full for all tools).",
   );
 }
 

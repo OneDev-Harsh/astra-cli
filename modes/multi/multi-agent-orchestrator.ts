@@ -19,12 +19,60 @@ import {
 } from "../agent/types";
 import type { ShellPolicyMode } from "../../config/index.ts";
 import { createAgentTools } from "../agent/agent-tools";
+import {
+  ALL_DOCUMENT_TOOL_NAMES,
+  MUTATING_DOCUMENT_TOOL_NAMES,
+  createDocumentTools,
+  createReadOnlyDocumentTools,
+  READ_ONLY_DOCUMENT_TOOL_NAMES,
+} from "../agent/document-tools";
+import { isDocumentRequest } from "../stream-helpers.ts";
 import { ToolLoopAgent, stepCountIs } from "ai";
 import { getAgentModel, getMultiRetryConfig } from "../../ai";
 import { withRetry } from "../../core/retry";
 import { ProjectContextLoader } from "../../session/project-context";
 import chalk from "chalk";
 import type { LanguageModelUsage } from "../../tui/spinner";
+
+export function selectRoleTools(
+  goal: string,
+  allTools: Record<string, any>,
+  agentConfig: AgentConfig,
+): Record<string, any> {
+  const filtered: Record<string, any> = {};
+  for (const toolName of agentConfig.tools) {
+    if (toolName in allTools) {
+      filtered[toolName] = allTools[toolName];
+    }
+  }
+
+  if (isDocumentRequest(goal)) {
+    const docAllowlist =
+      agentConfig.role === "implementer"
+        ? ALL_DOCUMENT_TOOL_NAMES
+        : agentConfig.role === "researcher" ||
+            agentConfig.role === "reviewer" ||
+            agentConfig.role === "coordinator"
+          ? READ_ONLY_DOCUMENT_TOOL_NAMES
+          : null;
+    if (docAllowlist) {
+      for (const toolName of docAllowlist) {
+        if (toolName in allTools) {
+          filtered[toolName] = allTools[toolName];
+        }
+      }
+    }
+  }
+
+  // Defense-in-depth: never expose mutating doc tools on read-only roles
+  if (agentConfig.role === "researcher" || agentConfig.role === "reviewer" || agentConfig.role === "coordinator") {
+    for (const mutName of MUTATING_DOCUMENT_TOOL_NAMES) {
+      delete filtered[mutName];
+    }
+  }
+
+  return filtered;
+}
 
 /**
  * Safely extract token counts from an AI SDK usage object.
@@ -248,15 +296,10 @@ export class MultiAgentOrchestrator {
   }
 
   private _filterToolsForAgent(
-    allTools: ReturnType<typeof createAgentTools>,
+    allTools: Record<string, any>,
     agentConfig: AgentConfig,
   ) {
-    const filtered: Record<string, any> = {};
-    for (const toolName of agentConfig.tools) {
-      if (toolName in allTools) {
-        filtered[toolName] = (allTools as Record<string, any>)[toolName];
-      }
-    }
+    const filtered = selectRoleTools(this.workflow.goal, allTools, agentConfig);
     this.logger.info(agentConfig.id, `Filtered tools: ${Object.keys(filtered).length} available`);
     return filtered;
   }
@@ -292,13 +335,23 @@ export class MultiAgentOrchestrator {
         break;
       case "custom": {
         const toolSet = new Set(agentConfig.tools);
-        config.tools.allowFileCreation = toolSet.has("create_file") || toolSet.has("create_folder");
+        config.tools.allowFileCreation =
+          toolSet.has("create_file") ||
+          toolSet.has("create_folder") ||
+          toolSet.has("create_word_doc") ||
+          toolSet.has("create_excel_workbook") ||
+          toolSet.has("create_presentation") ||
+          toolSet.has("create_pdf_doc");
         config.tools.allowFileModification =
           toolSet.has("modify_file") ||
           toolSet.has("replace_in_file") ||
           toolSet.has("append_to_file") ||
           toolSet.has("insert_at_line") ||
-          toolSet.has("delete_file");
+          toolSet.has("delete_file") ||
+          toolSet.has("edit_word_doc") ||
+          toolSet.has("edit_excel_workbook") ||
+          toolSet.has("edit_presentation") ||
+          toolSet.has("edit_pdf_doc");
         config.tools.allowFolderCreation = toolSet.has("create_folder");
         config.tools.allowShellExecution =
           toolSet.has("run_command") ||
@@ -323,7 +376,14 @@ export class MultiAgentOrchestrator {
     this.trackers.set(agentConfig.id, tracker);
     this.executors.set(agentConfig.id, executor);
 
-    const allTools = createAgentTools(executor);
+    const docTools =
+      agentConfig.role === "implementer" || agentConfig.role === "custom"
+        ? createDocumentTools(executor)
+        : createReadOnlyDocumentTools(executor);
+    const allTools = {
+      ...createAgentTools(executor),
+      ...docTools,
+    };
     const tools = this._filterToolsForAgent(allTools, agentConfig);
     const model = await this._getModelForAgent(agentConfig);
     const workspaceRoot = defaultAgentConfig().codebasePath;

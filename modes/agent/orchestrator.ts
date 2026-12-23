@@ -20,6 +20,7 @@ import {
     filterToolsForProfile,
     getLocalToolProfileNotice,
     isBrowserAutomationRequest,
+    isDocumentRequest,
     streamAgentResponse,
 } from "../stream-helpers.ts";
 import {
@@ -37,6 +38,7 @@ import { logAndContinue } from "../../core/logger";
 import { createWebTools } from "../plan/web-tools";
 import { McpProxyManager } from "../mcp/manager";
 import { createNativeBrowserTools } from "./browser-tools";
+import { createDocumentTools, DOCUMENT_AUTOMATION_INSTRUCTION } from "./document-tools";
 import { BrowserService } from "./browser-service";
 
 const compactLocalAstraInstruction =
@@ -71,11 +73,21 @@ function getToolDetailsString(toolName: string, input: any): string {
 
     switch (toolName) {
         case "read_file": return targetPath ? `reading ${chalk.yellow(targetPath)}` : "";
+        case "inspect_document": return targetPath ? `inspecting document ${chalk.yellow(targetPath)}` : "";
+        case "read_document": return targetPath ? `reading document ${chalk.yellow(targetPath)}` : "";
         case "create_file": return targetPath ? `creating ${chalk.green(targetPath)}` : "";
+        case "create_word_doc":
+        case "create_excel_workbook":
+        case "create_presentation":
+        case "create_pdf_doc": return targetPath ? `creating document ${chalk.green(targetPath)}` : "";
         case "modify_file":
         case "replace_in_file":
         case "append_to_file":
         case "insert_at_line": return targetPath ? `modifying ${chalk.yellow(targetPath)}` : "";
+        case "edit_word_doc":
+        case "edit_excel_workbook":
+        case "edit_presentation":
+        case "edit_pdf_doc": return targetPath ? `editing document ${chalk.yellow(targetPath)}` : "";
         case "delete_file": return targetPath ? `deleting ${chalk.red(targetPath)}` : "";
         case "create_folder": return targetPath ? `creating directory ${chalk.green(targetPath)}` : "";
         case "run_command":
@@ -331,16 +343,21 @@ export async function runAgentMode(preCapturedGoal?: string) {
         const resolvedConfig = resolveProviderConfigSafe();
         const isUiOrSiteRequest = /build.*(site|page|dashboard|interface|app|ui|frontend|view|screen)|create.*(landing|component|layout)/i.test(goal);
         const isBrowserRequest = isBrowserAutomationRequest(goal);
+        const isDocRequest = isDocumentRequest(goal);
         const includeBrowserTools =
             (resolvedConfig?.resolvedToolProfile ?? "full") === "full" || isBrowserRequest;
+        const includeDocTools =
+            (resolvedConfig?.resolvedToolProfile ?? "full") === "full" || isDocRequest;
         const showReasoning = (resolvedConfig?.thinking ?? "auto") !== "off";
         const profileNotice = getLocalToolProfileNotice(resolvedConfig, {
             browserToolsEnabled: isBrowserRequest && (resolvedConfig?.resolvedToolProfile ?? "full") === "core",
+            documentToolsEnabled: isDocRequest && (resolvedConfig?.resolvedToolProfile ?? "full") === "core",
         });
 
         const wrappedMcpTools = wrapToolsWithTimeout(dynamicMcpTools, 60_000);
         const rawTools = {
             ...createAgentTools(executor, { afterCreateFile: approveCreatedFile, afterQueueComponentInstall: approveComponentInstall, afterMutation: approveMutation }),
+            ...(includeDocTools ? createDocumentTools(executor, { afterCreateFile: approveCreatedFile, afterMutation: approveMutation }) : {}),
             ...createSessionTools(config.codebasePath),
             ...createWebTools(tracker),
             ...wrappedMcpTools,
@@ -349,6 +366,7 @@ export async function runAgentMode(preCapturedGoal?: string) {
         const tools = filterToolsForProfile(rawTools, resolvedConfig, {
             isUiRequest: isUiOrSiteRequest,
             isBrowserRequest,
+            isDocumentRequest: isDocRequest,
             dynamicMcpNames: Object.keys(wrappedMcpTools),
         });
 
@@ -366,6 +384,7 @@ export async function runAgentMode(preCapturedGoal?: string) {
             useCompactInstruction ? "" : "All mutations are staged until approval.",
             useCompactInstruction ? "" : "You have access to historical state updates loaded in the overlay loop.",
             includeBrowserTools ? BROWSER_AUTOMATION_INSTRUCTION : "",
+            includeDocTools ? DOCUMENT_AUTOMATION_INSTRUCTION : "",
             uiTriggerInstruction,
             baseInstruction,
         ]

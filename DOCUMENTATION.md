@@ -57,19 +57,20 @@ A standalone **arcade** with 6 mini-games (HTML canvas) is also included.
 ## 2. Feature Overview
 
 - **Five interaction modes** — Auto, Agent, Ask, Plan, and Multi-Agent
-- **65+ built-in tools** — 39 core/dev/UI/web/MCP tools, 26 Playwright browser automation tools, 3 session tools, `web_crawl`, plus dynamically registered MCP server tools
-- **Browser Automation via Playwright** — Singleton Chromium controller with 26 tools (navigation, history, clicking, typing, form filling, key presses, waiting, scrolling, viewport sizing, page snapshots, HTML extraction, workspace-confined screenshots, tab lifecycle, and JS evaluation)
+- **75+ built-in tools** — 39 core/dev/UI/web/MCP tools, 10 native document tools (`.docx`/`.xlsx`/`.pptx`/`.pdf`), 26 Bun-native CDP browser automation tools, 3 session tools, `web_crawl`, plus dynamically registered MCP server tools
+- **Native Office & PDF Engines (`core/documents/`)** — Pure-JS/TS in-memory creation, inspection, paginated reading, and lossless surgical editing for Word (`.docx`), Excel (`.xlsx`), PowerPoint (`.pptx`), and PDF (`.pdf`) via lazy `await import(...)` loaders (zero cold-start tax)
+- **Browser Automation via Bun-Native CDP (`cdp-browser.ts`)** — Singleton Chromium/Chrome/Edge controller (`browser-service.ts`) with 26 tools (navigation, history, clicking, typing, form filling, key presses, waiting, scrolling, viewport sizing, page snapshots, HTML extraction, workspace-confined screenshots, tab lifecycle, and JS evaluation)
 - **Model Context Protocol (MCP) Support** — Async `@ai-sdk/mcp` v2 client connecting stdio MCP servers merged from `~/.astra/mcp.json` and `.astra/mcp-config.json`, with 60s tool timeout protection and fast-fail on missing binaries
 - **Layered JSON/JSONC Config (`config/`)** — Five-tier merged configuration (`astra.json` / `astra.jsonc`) with `{env:VAR}` and `{file:path}` substitution, schema validation, and one-time legacy `.env` migration
 - **Workspace-level Context (`ASTRA.md`)** — Automatic parsing and injection of `ASTRA.md` workspace guidelines into agent system prompts
 - **Streaming output** — Agent, Ask, and Plan modes stream via `agent.stream()` with ANSI-safe terminal updates, nested spinner pausing, and live token telemetry (↑input / ↓output counters, tok/s velocity)
 - **Full filesystem access** — read, create, modify, and delete files and directories through an AI agent, all via an in-memory staging overlay
-- **Shell execution** — sync (`run_command`), detached background (`run_background_command`), and queued post-approval execution (`execute_shell`), gated by `allowShellExecution`
+- **Shell execution & policy guard** — sync (`run_command`), detached background (`run_background_command`), and queued post-approval execution (`execute_shell`), gated by `allowShellExecution` and fail-closed `shell-policy.ts` confirmation (`safety.shellPolicy`: `"ask" | "allow-readonly" | "allow-all"`)
 - **Git integration** — `git status`, `git diff`, and `git log` tools for repository awareness
 - **Project-aware tooling & UI** — run tests, linting, formatting, framework detection (`package.json`), design system queries (`query_global_design_system`), and shadcn component installs (`fetch_premium_ui_component`)
 - **Web research** — built-in web search (Firecrawl or DuckDuckGo fallback), URL crawling (Firecrawl or `fetch` fallback), and HTTP fetching
-- **Staging-first mutations** — no file is ever written or deleted without explicit user approval
-- **Per-file diff review** — granular approval flow with unified diffs
+- **Staging-first mutations** — no text or binary Office/PDF file is ever written or deleted without explicit user approval
+- **Per-file diff & binary summary review** — granular approval flow with unified text diffs and readable binary structural summary cards (`formatBinarySummaryCard`)
 - **Skill system** — discover and load `SKILL.md` files from workspace `.skills/`, built-in `.skills/`, `SKILLS_DIRS`, Cursor, and Claude directories
 - **Configurable safety** — exclude patterns (`node_modules`, `.git`, `dist`, `build`, `.next`, `*.log`, `.env*` while allowing `.env.example`), file size limits (default 1 MB), per-tool permission toggles per agent role
 - **Session management** — persisted to disk with fast local summaries, synchronous exit flush, auto-resume on interruption, and debounced cache layer
@@ -175,6 +176,7 @@ All model instantiation routes through `ai/providers/registry.ts` (`getModelFrom
 | `ASTRA_LOCAL_MODEL` | Override local model identifier |
 | `ASTRA_LOCAL_API_KEY` | Optional Bearer token referenced via `"{env:ASTRA_LOCAL_API_KEY}"` in `astra.json` |
 | `ASTRA_TOOL_PROFILE` | Override tool profile (`auto`, `full`, or `core`) |
+| `ASTRA_SHELL_POLICY` | Override shell command confirmation policy (`ask`, `allow-readonly`, or `allow-all`) |
 | `FIRECRAWL_API_KEY` | Enables `web_search` and `web_crawl` via Firecrawl SDK (otherwise falls back to DuckDuckGo search and direct `fetch()`) |
 | `SKILLS_DIRS` | Semicolon-separated paths to additional custom skill directories |
 | `ASTRA_CONFIG_DIR` | Overrides the global config root directory (`~/.astra`) for config, logs, history, and MCP config |
@@ -233,8 +235,8 @@ All model instantiation routes through `ai/providers/registry.ts` (`getModelFrom
 - Module resolution: `bundler`
 - Strict mode enabled
 - Types: `bun`
-- Key strict flags: `noFallthroughCasesInSwitch`, `noUncheckedIndexedAccess`, `noImplicitOverride`
-- Looser flags: `noUnusedLocals: false`, `noUnusedParameters: false`
+- Key strict flags: `noFallthroughCasesInSwitch`, `noUncheckedIndexedAccess`, `noImplicitOverride`, `noUnusedLocals`, `noUnusedParameters`
+- Dead-code checks (`noUnusedLocals: true`, `noUnusedParameters: true`) are enforced cleanly across the codebase
 
 ---
 
@@ -245,7 +247,7 @@ Astra uses **Commander** (`commander@^15.0.0`) for CLI argument parsing.
 ### `astra` (Default Action & Options)
 
 ```
-astra [-a | --auto] [-m <mode> | --mode <mode>] [--profile <name>] [--provider <provider>] [--model <model>] [--base-url <url>] [--no-think] [--tool-profile <profile>] [prompt...]
+astra [-a | --auto] [-m <mode> | --mode <mode>] [--profile <name>] [--provider <provider>] [--model <model>] [--base-url <url>] [--no-think] [--tool-profile <profile>] [--shell-policy <policy>] [prompt...]
 ```
 
 - **With prompt:** `astra "fix the bug"` → joins words and invokes **`runAgentMode()`** directly.
@@ -331,7 +333,7 @@ Infinite `while(true)` loop with `@clack/prompts` `select()`:
 2. **Initialization** — `defaultAgentConfig()` with codebase path, 1 MB file size limit, exclude patterns, all tool permissions enabled
 3. **File creation, mutation & UI component hooks** — `approveCreatedFile`, `approveMutation`, and `approveComponentInstall` callbacks approve & apply staged operations cleanly
 4. **Session begin** — `beginSession()` records the goal and transcript user message; loads context summary and hydrates overlay history if resuming
-5. **Agent construction & local scoping** — `ToolLoopAgent` with model from `getAgentModel(sessionEntry.id)`, `stopWhen: stepCountIs(50)`, workspace/`ASTRA.md` instructions (plus `BROWSER_AUTOMATION_INSTRUCTION` whenever browser tools are attached). In `"full"` mode, registers all 39 agent tools + 3 session tools + 3 web tools + 60s timeout-wrapped MCP tools + 26 browser tools. In `"core"` local mode (`resolvedToolProfile === "core"`), `filterToolsForProfile()` narrows the schema to 14 essential coding tools + connected MCP tools, bounds tool outputs (`4,500`–`10,000` chars), caps `ASTRA.md`/resumed session context (`buildCompactContextSummary()`), and enables 10 essential Playwright browser tools (or UI tools) automatically on demand via `isBrowserAutomationRequest()`.
+5. **Agent construction & local scoping** — `ToolLoopAgent` with model from `getAgentModel(sessionEntry.id)`, `stopWhen: stepCountIs(50)`, workspace/`ASTRA.md` instructions (plus `BROWSER_AUTOMATION_INSTRUCTION` and `DOCUMENT_AUTOMATION_INSTRUCTION` when attached). In `"full"` mode, registers all 39 agent tools + 10 document tools + 3 session tools + 3 web tools + 60s timeout-wrapped MCP tools + 26 CDP browser tools. In `"core"` local mode (`resolvedToolProfile === "core"`), `filterToolsForProfile()` narrows the schema to 14 essential coding tools + connected MCP tools, bounds tool outputs (`4,500`–`10,000` chars), caps `ASTRA.md`/resumed session context (`buildCompactContextSummary()`), and enables 10 essential CDP browser tools (`isBrowserAutomationRequest()`), 10 native document tools (`isDocumentRequest()`), or UI tools automatically on demand.
 6. **Agent execution** — wrapped in `withSpinner()`, uses `agent.stream()` via shared `streamAgentResponse()` (suppressing default AI SDK stderr error dumps via `onError: () => {}`, streaming `<think>` reasoning chunks unless `--no-think`, logging `tool-error` parts, and warning clearly on `finishReason === "length"`); `onStepFinish` logs each tool call and warns on repeated identical calls; on error, `promptToRetryAiCall()` displays full `LocalProviderError` hints cleanly.
 7. **Approval flow** — `runApprovalFlow(tracker)` presents pending staged changes
 8. **Apply changes** — `executor.applyApprovedFromTracker()` replays approved actions and appends to global history
@@ -345,7 +347,7 @@ Read-only Q&A interface.
 
 1. **Question input & model preload** — "What would you like to ask?" (model preload errors caught cleanly with `process.exitCode = 1`)
 2. **Read-only config** — all mutation permissions disabled (`allowShellExecution`, `allowFileModification`, `allowFileCreation`, `allowFolderCreation`)
-3. **Tool set** — `createReadOnlyTools()` picks an explicit allowlist of 13 read-only tools from `createAgentTools()` (`read_file`, `read_multiple_files`, `list_files`, `search_files`, `analyze_codebase`, `grep`, `git_status`, `git_diff`, `git_log`, `read_package_json`, `detect_framework`, `list_skills`, `read_skill`) + `createWebTools()` + `createSessionTools()`
+3. **Tool set** — `createAskTools()` picks an explicit allowlist of 13 read-only filesystem/git/skill tools (`read_file`, `read_multiple_files`, `list_files`, `search_files`, `analyze_codebase`, `grep`, `git_status`, `git_diff`, `git_log`, `read_package_json`, `detect_framework`, `list_skills`, `read_skill`), read-only document inspection/reading (`inspect_document`, `read_document` on `full` or `isDocumentRequest()`), `createWebTools()`, and `createSessionTools()`. It never exposes `create_*` / `edit_*` document tools, mutating text tools, shell tools, or browser tools.
 4. **Agent execution** — `ToolLoopAgent` with `stopWhen: stepCountIs(25)`, spinner "Thinking...", tool calls logged in cyan, streamed live without duplicating the final text afterward
 5. **Optional save & cleanup** — user can save Q&A as `.md` file with `## Question` / `## Answer` headings; file creation is temporarily enabled for that one file and approved cleanly, followed by `endSession()` + `flushSessionStore()` in `finally`.
 
@@ -359,7 +361,7 @@ Read-only Q&A interface.
 4. **Execution** — each selected step runs as an independent `ToolLoopAgent` (50 steps max) with full agent, web, session, MCP, and browser tools (or scoped via `filterToolsForProfile()`, `buildCompactContextSummary()`, and on-demand `isBrowserAutomationRequest()` in `"core"` local mode); `planner.ts` wraps local models without native `structuredOutputs` using `wrapModelForStructuredOutput()` (`cleanLocalJsonOutput` transform)
 5. **Approval, apply & cleanup (`try/finally`)** — single `runApprovalFlow()` for pending changes across steps, `endSession()`, plus `BrowserService.getInstance().shutdown()`, `McpProxyManager.getInstance().shutdown()`, and `flushSessionStore()` in `finally`.
 
-> **Note (`modes/auto.ts` & Ollama):** Action-oriented browser automation requests route straight to `agent` mode even if phrased as a question ending in `?`, keeping conceptual `"what is / how does"` queries in read-only `Ask` mode. For local Ollama on 8GB VRAM GPUs (`/v1/chat/completions` ignores per-request `num_ctx`), set `OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8_0`, and `OLLAMA_CONTEXT_LENGTH=16384` (or `8192`).
+> **Note (`modes/auto.ts` & Ollama):** Action-oriented browser automation requests and document creation/editing requests (`isDocumentMutationRequest()`) route straight to `agent` mode even if phrased as a question ending in `?`, keeping read-only codebase and document summarization/inspection queries (`"summarize report.pdf"`) in `Ask` mode. For local Ollama on 8GB VRAM GPUs (`/v1/chat/completions` ignores per-request `num_ctx`), set `OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8_0`, and `OLLAMA_CONTEXT_LENGTH=16384` (or `8192`).
 
 ### 6.6 Multi-Agent Mode
 
@@ -376,12 +378,13 @@ Read-only Q&A interface.
 
 ### Architecture
 
-1. **`ToolExecutor`** (`modes/agent/tool-executor.ts`) — Core execution engine. Mutations staged in memory overlay.
+1. **`ToolExecutor`** (`modes/agent/tool-executor.ts`) — Core execution engine with dual text (`overlay`) and binary (`binaryOverlay`) in-memory staging plus `shell-policy.ts` enforcement.
 2. **`createAgentTools()`** (`modes/agent/agent-tools.ts`) — Wraps `ToolExecutor`, UI, and MCP helpers as 39 Vercel AI SDK `tool()` entries with Zod schemas.
-3. **`createWebTools()`** (`modes/plan/web-tools.ts`) — Firecrawl web tools with DuckDuckGo search and direct `fetch()` crawl fallbacks.
-4. **`createSessionTools()`** (`session/session-tools.ts`) — 3 session management tools injected into every agent.
-5. **`createNativeBrowserTools()`** (`modes/agent/browser-tools.ts`) — 26 Playwright browser automation tools.
-6. **`McpProxyManager`** (`modes/mcp/manager.ts`) — Async `@ai-sdk/mcp` v2 stdio MCP client and server proxy manager.
+3. **`createDocumentTools()` / `createReadOnlyDocumentTools()`** (`modes/agent/document-tools.ts`) — 10 compact tools (`inspect_document`, `read_document`, `create_*` / `edit_*` for `.docx`/`.xlsx`/`.pptx`/`.pdf`) with lazy dynamic imports to `core/documents/`.
+4. **`createWebTools()`** (`modes/plan/web-tools.ts`) — Firecrawl web tools with DuckDuckGo search and direct `fetch()` crawl fallbacks.
+5. **`createSessionTools()`** (`session/session-tools.ts`) — 3 session management tools injected into every agent.
+6. **`createNativeBrowserTools()`** (`modes/agent/browser-tools.ts`) — 26 Bun-native CDP browser automation tools.
+7. **`McpProxyManager`** (`modes/mcp/manager.ts`) — Async `@ai-sdk/mcp` v2 stdio MCP client and server proxy manager.
 
 ### Complete Tool List
 
@@ -400,13 +403,23 @@ Read-only Q&A interface.
 | `replace_in_file` | Replace text inside a file (supports `replaceAll`) | ✅ |
 | `append_to_file` | Append content to end of a file | ✅ |
 | `insert_at_line` | Insert content at a specific line | ✅ |
-| `run_command` | Run a shell command synchronously (respects `allowShellExecution`) | ❌ |
-| `run_background_command` | Start a detached background process | ❌ |
+| `run_command` | Run a shell command synchronously (enforces `allowShellExecution` & `shell-policy.ts`) | ⚠️ Confirmed if mutating |
+| `run_background_command` | Start a detached background process (requires approval under `"ask"` policy) | ⚠️ Confirmed |
 | `execute_shell` | Queue a shell command for post-approval | ✅ |
-| `run_tests` | Auto-detect and run test suite | ❌ |
-| `run_test_file` | Run a specific test file | ❌ |
-| `lint_project` | Auto-detect and run linting | ❌ |
-| `format_project` | Auto-detect and run formatting | ❌ |
+| `run_tests` | Auto-detect and run test suite (enforces `allowShellExecution` & `shellPolicy`) | ❌/⚠️ |
+| `run_test_file` | Run a specific test file (enforces `allowShellExecution` & `shellPolicy`) | ❌/⚠️ |
+| `lint_project` | Auto-detect and run linting (enforces `allowShellExecution` & `shellPolicy`) | ❌/⚠️ |
+| `format_project` | Auto-detect and run formatting (mutating; requires approval under `"ask"`) | ✅ |
+| `inspect_document` | Inspect `.docx`/`.xlsx`/`.pptx`/`.pdf` structure, sheets, slides, pages, or forms | ❌ |
+| `read_document` | Read paginated text, tables, slide contents/notes, or worksheet rows cleanly | ❌ |
+| `create_word_doc` | Stage creation of a formatted `.docx` document (`docx` engine) | ✅ |
+| `edit_word_doc` | Losslessly edit an existing `.docx` (split-run find/replace, insert/append, tables, metadata) | ✅ |
+| `create_excel_workbook` | Stage creation of a styled multi-sheet `.xlsx` workbook with formulas & validations | ✅ |
+| `edit_excel_workbook` | Edit existing `.xlsx` sheets, cells, formulas, rows, freeze panes & auto-filters in-place | ✅ |
+| `create_presentation` | Stage creation of a themed 16:9 `.pptx` presentation with charts, tables & notes | ✅ |
+| `edit_presentation` | Losslessly edit `.pptx` slides, split-run text, speaker notes, order, delete & append | ✅ |
+| `create_pdf_doc` | Stage creation of a multi-page `.pdf` via `pdf-lib` or self-contained CDP HTML-to-PDF | ✅ |
+| `edit_pdf_doc` | Merge, extract, reorder, rotate, delete, watermark/overlay, or fill/flatten PDF AcroForms | ✅ |
 | `git_status` | `git status --short` | ❌ |
 | `git_diff` | `git diff` (optionally staged) | ❌ |
 | `git_log` | `git log --oneline` | ❌ |
@@ -451,38 +464,40 @@ Read-only Q&A interface.
 | `browser_switch_tab` | Switch focus to a tab index | ❌ |
 | `browser_list_tabs` | List open browser tabs | ❌ |
 | `browser_set_viewport` | Set browser viewport width and height | ❌ |
-| `browser_close` | Shut down the Playwright browser session | ❌ |
+| `browser_close` | Shut down the CDP browser session | ❌ |
 | `list_mcp_servers` | List configured stdio MCP servers and connection status | ❌ |
 | `add_mcp_server` | Add and configure a new stdio-based MCP server | ❌ |
 | `remove_mcp_server` | Disconnect and remove a configured MCP server | ❌ |
 | `invoke_mcp_tool` | Forward a tool execution to a connected MCP server | ❌ |
 
-### Staging Overlay Internals
+### Staging Overlay & Shell Policy Internals
 
-`ToolExecutor` maintains three internal data structures:
+`ToolExecutor` maintains four core staging structures alongside shell policy gating:
 
 ```typescript
-private overlay = new Map<string, string>()  // staged file contents
-private deleted = new Set<string>()          // staged deletions
-private appliedActionIds = new Set<string>() // already-applied action IDs
+private overlay = new Map<string, string>()                       // staged UTF-8 text files
+private binaryOverlay = new Map<string, StagedBinaryEntry>()        // staged binary docs (.docx/.xlsx/.pptx/.pdf)
+private deleted = new Set<string>()                               // staged deletions
+private appliedActionIds = new Set<string>()                      // already-applied action IDs
 ```
 
-- `createFile()`: rejects duplicates already staged in `overlay`; removes from `deleted`, adds to `overlay`
-- `modifyFile()`: adds to `overlay` (reads `before` from overlay or disk); `replaceInFile()` rejects empty search strings and supports `replaceAll`
-- `deleteFile()`: removes from `overlay`, adds to `deleted`
-- `getEffectiveText()` (`readFile` / `readMultipleFiles`): checks `deleted` → `overlay` → disk, in that order
-- `discardStagedPath()`: resets pending actions for that path and rebuilds remaining staged `overlay`/`deleted` state cleanly
+- `createFile()` / `modifyFile()` / `replaceInFile()`: UTF-8 text staging (guards reject binary Office/PDF paths cleanly with a pointer to document tools)
+- `stageBinaryFile()` / `readBinaryFile()`: stores `Uint8Array` payloads + `DocumentChangeSummary` up to 50 MB without dumping base64 megabytes into `actions.jsonl` (only SHA-256 + summary saved on approval)
+- `deleteFile()`: supports both UTF-8 files and binary documents; removes from `overlay`/`binaryOverlay` and adds to `deleted`
+- `getEffectiveText()` / `readBinaryFile()`: checks `deleted` → `overlay` / `binaryOverlay` → disk, supporting multi-step create → inspect → edit chains inside one session
+- `discardStagedPath()`: resets pending actions for that path and rebuilds remaining non-rejected text and binary state cleanly
+- `modes/agent/shell-policy.ts`: fail-closed `classifyShellCommand()` escalates metacharacters (`&&`, `||`, `;`, `|`, redirection, `$()`, backticks, newlines, Windows unshielded quotes) and blocks catastrophic commands before inline `approveShellCommand` confirmation
 - Exclude safety: blocks `node_modules`, `.git`, `dist`, `build`, `.next`, `*.log`, and `.env*` while explicitly allowing `.env.example`
 
-### Browser Automation (Playwright)
+### Browser Automation (Bun-Native CDP)
 
-Astra integrates Playwright for full programmatic browser control across **26 tools**, managed by the `BrowserService` singleton (`modes/agent/browser-service.ts`) with clean page/tab lifecycle recovery and `shutdown()` cleanup on exit.
+Astra integrates a Bun-native WebSocket Chrome DevTools Protocol client (`CdpConnection`, `CdpPage`, `CdpLocator` in `modes/agent/cdp-browser.ts`) paired with direct `--remote-debugging-port=0` Chrome/Edge/cached-Chromium spawning in `BrowserService` (`modes/agent/browser-service.ts`), exposing **26 tools** without a runtime Playwright dependency.
 
 Key safety & helper utilities in `modes/agent/browser-tools.ts`:
 - **`normalizeUrl()`**: Normalizes bare hostnames (`localhost:3000` -> `http://...`, external domains -> `https://...`) while allowing `http://`, `https://`, and `file://`.
 - **`resolveBrowserFilePath()`**: Confines screenshot file paths strictly within the workspace root.
-- **`parseSelector()`**: Supports CSS, `role=...[name=...]`, `text=...`, `aria=...` (with quote escaping), and `xpath=...` selectors.
-- **`validateKey()`**: Validates named Playwright keys, punctuation, single characters, and combinations (`Control+a`, `Shift+Tab`).
+- **`parseSelector()`**: Supports CSS, `role=...[name=...]`, `text=...` (leaf-first matching), `aria=...` (with quote escaping), and `xpath=...` selectors.
+- **`validateKey()`**: Validates named CDP keyboard keys, punctuation, single characters, and combinations (`Control+a`, `Shift+Tab`).
 - **`browser_evaluate`**: Evaluates JavaScript in the page context, retrying parenthesized object-literal syntax only when initial evaluation throws a `SyntaxError`.
 
 ### Model Context Protocol (MCP)
@@ -527,7 +542,8 @@ The `ProjectContextLoader` (`session/project-context.ts`) searches for an `ASTRA
 
 `groupPending()` sorts into `ReviewGroup[]`:
 - File mutations grouped by path, ordered alphabetically
-- Multiple actions on same path → combined `composeBeforeAfter()` diff
+- Multiple text actions on same path → combined `composeBeforeAfter()` diff
+- Binary document actions (`.docx`, `.xlsx`, `.pptx`, `.pdf`) → combined `composeBinaryDetails()` + `formatBinarySummaryCard()` structural card (`[CREATE]` / `[MODIFY]` / `[DELETE]`, sizes, structure & changes)
 - Folder creations show no diff
 - Shell commands shown individually
 
@@ -535,13 +551,14 @@ The `ProjectContextLoader` (`session/project-context.ts`) searches for an `ASTRA
 
 - `formatPatch()`: `diff.createTwoFilesPatch()` with 3 lines of context
 - `composeBeforeAfter()`: first action's `before` → last action's `after`
+- `formatBinarySummaryCard()`: human-readable structural summary card for binary documents
 
 ### Phase 3: Application (`applyApprovedFromTracker`)
 
 1. Folder creation first (sorted by time)
-2. File operations sorted by timestamp, grouped by path → only the **last** action per path applied
+2. File operations sorted by timestamp, grouped by path → only the **last** action per path applied (atomic temp-file + rename binary `Uint8Array` writes for `isBinary` entries; UTF-8 writes for text entries)
 3. Shell commands executed via `spawnSync` with 16 MB buffer
-4. Action IDs tracked in `appliedActionIds` to prevent double-application
+4. Action IDs tracked in `appliedActionIds` to prevent double-application; `actions.jsonl` stores metadata & SHA-256 checksums without raw binary dumps
 
 ---
 
@@ -619,7 +636,7 @@ interface SessionEntry {
     workspacePath: string
     mode: 'agent' | 'ask' | 'plan' | 'multi' | 'auto'
     status: 'active' | 'completed' | 'interrupted'
-    summary: string          // LLM-generated
+    summary: string          // Fast local summary
     lastGoal: string
     allGoals: string[]
     touchedFiles: string[]
@@ -871,8 +888,17 @@ astrabot/
 │       ├── registry.ts             # 5-tier precedence resolver & model cache
 │       └── *.test.ts               # Adapter, discovery & registry tests
 │
-├── core/                           # Core utilities
+├── core/                           # Core utilities & pure-JS document engines
 │   ├── logger.ts                   # Centralised error logger
+│   ├── documents/                  # Pure-JS Office & PDF engines (lazy imported)
+│   │   ├── index.ts                # Unified inspectDocument / readDocument dispatcher
+│   │   ├── types.ts                # Shared document contracts & error types
+│   │   ├── ooxml-utils.ts          # Magic-byte detection, zip-bomb checks & XML surgery
+│   │   ├── docx-engine.ts          # Word create / inspect / read / lossless edit
+│   │   ├── xlsx-engine.ts          # Excel multi-sheet create / inspect / read / edit
+│   │   ├── pptx-engine.ts          # PowerPoint 16:9 deck create / inspect / read / edit
+│   │   ├── pdf-engine.ts           # PDF structured / CDP HTML create, inspect & edit
+│   │   └── *.test.ts               # Document engine & OOXML safety unit tests
 │   └── retry/                      # Retry engine
 │       ├── index.ts                # Re-exports
 │       ├── retry-config.ts         # ErrorCategory, RetryConfig, presets
@@ -895,17 +921,19 @@ astrabot/
 │   ├── setup.test.ts               # Provider-switching & setup state tests
 │   ├── stream-helpers.ts           # Shared reasoning/text stream & hint helper
 │   ├── agent/                      # Agent mode
-│   │   ├── types.ts                # ActionType, ActionLog, AgentConfig
+│   │   ├── types.ts                # ActionType, ActionLog, AgentConfig, StagedBinaryEntry
 │   │   ├── action-tracker.ts       # Append-only action log
 │   │   ├── agent-tools.ts          # 39 Vercel AI SDK tools
+│   │   ├── document-tools.ts       # 10 lazy-imported Office/PDF AI SDK tools
+│   │   ├── shell-policy.ts         # Fail-closed shell command classifier & precedence
 │   │   ├── cdp-browser.ts          # Bun-native WebSocket CDP driver (CdpConnection, CdpPage, CdpLocator)
 │   │   ├── browser-service.ts      # Chromium/Chrome/Edge CDP browser lifecycle manager
 │   │   ├── browser-tools.ts        # 26 browser automation tools
-│   │   ├── tool-executor.ts        # Staging overlay + implementations
-│   │   ├── diff-view.ts            # Unified diff generation
-│   │   ├── approval.ts             # Approval flow
+│   │   ├── tool-executor.ts        # Text & binary staging overlays + implementations
+│   │   ├── diff-view.ts            # Unified text diffs & binary summary card formatter
+│   │   ├── approval.ts             # Approval flow & inline shell prompt
 │   │   ├── orchestrator.ts         # Full agent lifecycle
-│   │   └── *.test.ts               # browser-tools & tool-executor tests
+│   │   └── *.test.ts               # Staging, shell-policy, document, browser & diff tests
 │   ├── ask/                        # Ask mode
 │   │   └── orchestrator.ts         # Read-only Q&A
 │   ├── plan/                       # Plan mode
@@ -970,27 +998,29 @@ astrabot/
 | `@modelcontextprotocol/sdk` | ^1.29.0 | Model Context Protocol SDK |
 | `@openrouter/ai-sdk-provider` | ^2.9.0 | OpenRouter LLM provider |
 | `@clack/prompts` | ^1.4.0 | Interactive terminal prompts |
-| `@clack/core` | ^1.3.1 | Core prompt primitives |
 | `@mendable/firecrawl-js` | ^4.25.1 | Firecrawl SDK |
-| `playwright` | ^1.61.1 | Browser automation engine |
 | `commander` | ^15.0.0 | CLI argument parsing |
 | `chalk` | ^5.6.2 | Terminal string styling |
 | `figlet` | ^1.11.0 | ASCII art banner |
-| `ink` | ^7.1.1 | Terminal React UI renderer dependency |
-| `react` | ^19.2.8 | React runtime for Ink |
 | `marked` | ^18.0.4 | Markdown parser |
 | `marked-terminal` | ^7.3.0 | Markdown terminal renderer |
 | `diff` | ^9.0.0 | Unified diff generation |
 | `dotenv` | ^17.4.2 | `.env` file loading |
-| `docx` | ^9.7.1 | Word document generation |
-| `@types/node` | ^25.9.1 | Node.js type definitions |
-| `@types/marked-terminal` | ^6.1.1 | Type definitions |
+| `docx` | ^9.19.0 | Structured Word (`.docx`) document creation |
+| `exceljs` | ^4.4.0 | Styled multi-sheet Excel (`.xlsx`) read/create/edit |
+| `pptxgenjs` | ^4.0.1 | Structured 16:9 PowerPoint (`.pptx`) deck generation |
+| `pdf-lib` | ^1.17.1 | PDF creation, merge, split, rotate, watermark & AcroForms |
+| `unpdf` | ^3.1.0 | Serverless/Bun-native PDF text, metadata & form extraction |
+| `jszip` | ^3.10.2 | Pure-JS OOXML ZIP inspection & surgical XML mutation |
+| `fast-xml-parser` | ^5.12.1 | Safe XML parsing for OOXML document metadata |
 
 ### Dev
 
 | Package | Version | Purpose |
 |---------|---------|---------|
 | `@types/bun` | latest | Bun type definitions |
+| `@types/marked-terminal` | ^6.1.1 | `marked-terminal` type definitions |
+| `@types/node` | ^25.9.1 | Node.js type definitions |
 
 ### Peer
 
@@ -1019,7 +1049,8 @@ astrabot/
 - [x] ~~Sandbox remote server~~ — migrated in v0.1.5
 - [x] ~~Persistent action history across sessions~~ — implemented in v0.1.7
 - [x] ~~Local LLM support~~ — OpenAI-compatible provider registry (`ai/providers/`), `astra setup` discovery, profiles & smart context budgeting
-- [x] ~~Playwright browser control~~ — 26 tools implemented (with on-demand core subset for local models)
+- [x] ~~Bun-native CDP browser control~~ — 26 tools implemented via `cdp-browser.ts` (with on-demand core subset for local models)
+- [x] ~~Native Office & PDF document tools~~ — `.docx`, `.xlsx`, `.pptx`, `.pdf` create/inspect/read/surgical-edit with binary staging overlay
 - [x] ~~Model Context Protocol (MCP) integration~~ — implemented in v0.1.7 (v2 client & 60s timeout)
 - [x] ~~Workspace context (`ASTRA.md`)~~ — implemented in v0.1.7
 - [ ] Telegram mode
@@ -1038,13 +1069,13 @@ User Input (goal)
     │
     ▼
 ┌─────────────────┐
-│  ToolExecutor    │◄──── Staging Overlay (Map + Set)
+│  ToolExecutor    │◄──── Dual Text & Binary Staging Overlays + Shell Policy
 │  ActionTracker   │◄──── Append-only ActionLog[]
 └────────┬────────┘
          │ agent.stream()
          ▼
 ┌─────────────────┐
-│  ToolLoopAgent   │──── 65+ built-in + MCP tools available
+│  ToolLoopAgent   │──── 75+ built-in + MCP tools available
 │  (Vercel AI SDK) │◄──── max 50 steps
 │                  │◄──── context summary (if resuming)
 └────────┬────────┘

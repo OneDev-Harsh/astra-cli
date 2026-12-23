@@ -50,6 +50,8 @@ describe("modes/ask read-only tool allowlist", () => {
       "web_search",
       "fetch_url",
       "session_search",
+      "inspect_document",
+      "read_document",
     ];
     for (const toolName of expectedAllowed) {
       expect(names.has(toolName)).toBe(true);
@@ -72,6 +74,14 @@ describe("modes/ask read-only tool allowlist", () => {
       "browser_navigate",
       "browser_click",
       "browser_type",
+      "create_word_doc",
+      "edit_word_doc",
+      "create_excel_workbook",
+      "edit_excel_workbook",
+      "create_presentation",
+      "edit_presentation",
+      "create_pdf_doc",
+      "edit_pdf_doc",
     ];
     for (const blocked of forbiddenTools) {
       expect(names.has(blocked)).toBe(false);

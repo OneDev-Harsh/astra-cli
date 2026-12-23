@@ -6,6 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.2.1]
+
+### Added
+
+- **Native Office & PDF Document Engines (`core/documents/`)** — Added pure-JS/TS in-memory creation, inspection, paginated reading, and lossless surgical editing for **Word (`.docx`)** (`docx` + `jszip` + `fast-xml-parser`), **Excel (`.xlsx`)** (`exceljs`), **PowerPoint (`.pptx`)** (`pptxgenjs` + `jszip` preserving `p:sldIdLst` slide ordering, slide layouts, notes parts, and rels), and **PDF (`.pdf`)** (`pdf-lib` + `unpdf` with optional CDP HTML-to-PDF rendering, AcroForm inspection/filling, merging, rotating, watermarking, and scanned-page detection).
+- **Binary Staging Overlay & Structural Approval Cards (`modes/agent/tool-executor.ts`, `diff-view.ts`, `approval.ts`)** — Added an isolated `Uint8Array` `binaryOverlay` with 50 MB caps, workspace path validation, UTF-8 text-tool guards against binary Office/PDF paths, atomic temp-file writes on approval, lightweight SHA-256 + summary serialization in `actions.jsonl`, and readable `[CREATE]`/`[MODIFY]`/`[DELETE]` structural diff summary cards.
+- **10 Compact Document Tools & Mode Isolation (`modes/agent/document-tools.ts`, `modes/stream-helpers.ts`)** — Added lazy-imported `inspect_document`, `read_document`, `create_word_doc`, `edit_word_doc`, `create_excel_workbook`, `edit_excel_workbook`, `create_presentation`, `edit_presentation`, `create_pdf_doc`, and `edit_pdf_doc` with on-demand `isDocumentRequest()` injection for local `core` profiles, strict read-only isolation in Ask Mode and read-only multi-agent roles, and `auto.ts` routing (`create`/`edit` -> Agent Mode, `summarize`/`inspect` -> Ask Mode).
+- **Shell Execution Safety Policy (`modes/agent/shell-policy.ts`, `config/`, `index.ts`)** — Added fail-closed shell metacharacter detection (`&&`, `||`, `;`, `|`, redirection, `$()`, backticks, newlines, Windows unshielded quotes), catastrophic pattern blocking, strict read-only command allowlisting, 5-tier `safety.shellPolicy` (`"ask" | "allow-readonly" | "allow-all"`), `--shell-policy` / `ASTRA_SHELL_POLICY`, session command caching, and interactive `withSpinnerPaused()` approval prompts.
+- **Expanded Test Coverage (`30` test suites / `138` tests)** — Added tests across `core/documents/` (`ooxml-utils`, `docx-engine`, `xlsx-engine`, `pptx-engine`, `pdf-engine`), `modes/agent/binary-staging.test.ts`, `modes/agent/document-tools.test.ts`, `modes/agent/shell-policy.test.ts`, `modes/agent/diff-and-approval.test.ts`, `modes/agent/cdp-browser.test.ts`, `modes/ask/read-only-tools.test.ts`, `modes/auto-and-plan.test.ts`, `ai/secure-storage.test.ts`, and `session/session.test.ts`.
+
+### Changed
+
+- **Dependency Pruning & Playwright Decoupling (`package.json`, `modes/agent/browser-service.ts`)** — Removed unused runtime packages (`ink`, `react`, `@clack/core`, `playwright`), moved type-only packages (`@types/node`, `@types/marked-terminal`) to `devDependencies`, and replaced the static `playwright` import in `browser-service.ts` with direct cross-platform Chromium/Chrome/Edge cache discovery (`CHROMIUM_PATH` / `CHROME_PATH` / `ms-playwright`).
+- **Strict Dead-Code Checking (`tsconfig.json`)** — Enabled `"noUnusedLocals": true` and `"noUnusedParameters": true` across the codebase and eliminated dead imports/locals/methods cleanly.
+- **Session Store Config Resolution (`session/store.ts`, `session/session-cache.ts`)** — Resolved `ASTRA_CONFIG_DIR` dynamically in `getStoreDir()` / `getIndexFile()` and invalidated stale cache instances when config directories change in-process.
+
+### Fixed
+
+- **GCM Auth Tag Verification (`ai/secure-storage.ts`)** — Enforced exact salt/IV/16-byte authTag length checks and explicit `authTagLength` in `decryptValue()`.
+- **CDP Promise Timer Event Loop (`modes/agent/cdp-browser.ts`)** — Kept `Promise`-awaited connect/poll timers (`CdpConnection.connect`, `CdpPage.waitForTimeout`) ref'd so Bun's event loop wakes up deterministically without stalling.
+
+---
+
 ## [0.2.0]
 
 ### Added

@@ -2,14 +2,15 @@ import type { ActionTracker } from "./action-tracker";
 import chalk from "chalk";
 import {select, isCancel} from '@clack/prompts'
 import type { ActionLog, ShellApprovalCallback, ShellApprovalDecision } from "./types";
-import { composeBeforeAfter, formatPatch } from "./diff-view";
+import { composeBeforeAfter, composeBinaryDetails, formatBinarySummaryCard, formatPatch } from "./diff-view";
 import { renderTerminalMarkdown } from "../../tui/terminal-md";
 import { withSpinnerPaused } from "../../tui/spinner";
 
 export interface ReviewGroup{
     label:string;
     actionIds:string[],
-    patch:string | null
+    patch:string | null,
+    isBinary?: boolean
 }
 
 interface ApprovalFlowOptions {
@@ -49,6 +50,19 @@ export function groupPending(pending: ActionLog[]): ReviewGroup[] {
             patch: null,
         });
         continue;
+        }
+
+        if (sorted.some((x) => x.details.isBinary)) {
+            const composed = composeBinaryDetails(sorted);
+            const card = formatBinarySummaryCard(composed.actionType, p, composed.details);
+            const headline = card.split("\n")[0] ?? p;
+            groups.push({
+                label: headline,
+                actionIds: ids,
+                patch: card,
+                isBinary: true,
+            });
+            continue;
         }
 
         const { before, after } = composeBeforeAfter(sorted);
@@ -153,11 +167,15 @@ export async function runApprovalFlow(
             // User wants to see the diff
             if(opt === "diff"){
                 if (g.patch) {
-                    console.log(
-                        "\n" +
-                        renderTerminalMarkdown("```diff\n" + g.patch + "\n```\n") +
-                        "\n",
-                    );
+                    if (g.isBinary) {
+                        console.log(`\n${g.patch}\n`);
+                    } else {
+                        console.log(
+                            "\n" +
+                            renderTerminalMarkdown("```diff\n" + g.patch + "\n```\n") +
+                            "\n",
+                        );
+                    }
                 }
                 // ✓ Loop continues, ask again for this group
                 continue;

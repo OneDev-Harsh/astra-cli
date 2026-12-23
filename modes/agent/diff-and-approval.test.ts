@@ -38,8 +38,7 @@ describe("diff-view and approval grouping", () => {
     expect(deleted).toContain("-gone");
 
     const noop = formatPatch("same.ts", "same\n", "same\n");
-    expect(noop).not.toContain("\n+");
-    expect(noop).not.toContain("\n-");
+    expect(noop).not.toContain("\n@@");
   });
 
   test("composeBeforeAfter collapses sequential create -> edit -> edit -> delete transitions", () => {

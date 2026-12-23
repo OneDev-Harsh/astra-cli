@@ -140,7 +140,6 @@ export class CdpConnection {
         }
         reject(new Error(`Timed out connecting to browser DevTools (${timeoutMs}ms)`));
       }, timeoutMs);
-      timer.unref?.();
 
       ws.addEventListener(
         "open",
@@ -708,8 +707,7 @@ export class CdpPage implements BrowserPage {
 
   async waitForTimeout(ms: number): Promise<void> {
     await new Promise<void>((resolve) => {
-      const t = setTimeout(resolve, ms);
-      t.unref?.();
+      setTimeout(resolve, ms);
     });
   }
 

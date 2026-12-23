@@ -13,68 +13,13 @@ import { getAgentModel } from "../../ai";
 import { MultiAgentOrchestrator } from "./multi-agent-orchestrator";
 import { WorkflowBuilder, WorkflowTemplates } from "./workflow-builder";
 import type { MultiAgentWorkflow } from "./types";
-import { composeBeforeAfter, formatPatch } from "../agent/diff-view";
-import { createInteractiveShellApprover } from "../agent/approval";
+import { createInteractiveShellApprover, groupPending } from "../agent/approval";
 import { renderTerminalMarkdown } from "../../tui/terminal-md";
 import { withSpinner } from "../../tui/spinner";
-import type { ActionLog } from "../agent/types";
 import type { ActionTracker } from "../agent/action-tracker";
 import { logAndContinue } from "../../core/logger";
 import { beginSession, endMultiSession, flushSessionStore } from "../../session";
 import { McpProxyManager } from "../mcp/manager";
-
-interface ReviewGroup {
-  label: string;
-  actionIds: string[];
-  patch: string | null;
-}
-
-function groupPendingByAgent(pending: ActionLog[]): ReviewGroup[] {
-  const byPath = new Map<string, ActionLog[]>();
-  const shells: ActionLog[] = [];
-
-  for (const a of pending) {
-    if (a.type === "tool_execute") {
-      shells.push(a);
-      continue;
-    }
-    const key = a.path;
-    if (!byPath.has(key)) byPath.set(key, []);
-    byPath.get(key)!.push(a);
-  }
-
-  const groups: ReviewGroup[] = [];
-  const pathEntries = [...byPath.entries()].sort(([a], [b]) => a.localeCompare(b));
-
-  for (const [p, acts] of pathEntries) {
-    const sorted = acts.sort((x, y) => x.timestamp.getTime() - y.timestamp.getTime());
-    const ids = sorted.map((x) => x.id);
-
-    if (sorted.every((x) => x.type === "folder_create")) {
-      groups.push({
-        label: `Create folder: ${p}`,
-        actionIds: ids,
-        patch: null,
-      });
-      continue;
-    }
-
-    const { before, after } = composeBeforeAfter(sorted);
-    const patch = formatPatch(p, before, after);
-    const kinds = [...new Set(sorted.map((x) => x.type))].join(", ");
-    groups.push({ label: `${p} (${kinds})`, actionIds: ids, patch });
-  }
-
-  for (const s of shells) {
-    groups.push({
-      label: `Shell: ${s.details.command ?? "(no command)"}`,
-      actionIds: [s.id],
-      patch: null,
-    });
-  }
-
-  return groups;
-}
 
 const TEMPLATE_CATALOG = [
   { id: "code_review", name: "Code Review", template: WorkflowTemplates.codeReviewWorkflow },
@@ -373,7 +318,7 @@ async function runMultiAgentApprovalFlow(orchestrator: MultiAgentOrchestrator): 
       if (pending.length === 0) continue;
 
       console.log(chalk.bold(`\n🤖 Agent: ${agentId} (${pending.length} change(s))`));
-      const groups = groupPendingByAgent(pending);
+      const groups = groupPending(pending);
 
       for (const g of groups) {
         while (true) {
@@ -397,7 +342,11 @@ async function runMultiAgentApprovalFlow(orchestrator: MultiAgentOrchestrator): 
 
           if (opt === "diff") {
             if (g.patch) {
-              console.log("\n" + renderTerminalMarkdown("```diff\n" + g.patch + "\n```\n") + "\n");
+              if (g.isBinary) {
+                console.log(`\n${g.patch}\n`);
+              } else {
+                console.log("\n" + renderTerminalMarkdown("```diff\n" + g.patch + "\n```\n") + "\n");
+              }
             }
             continue;
           }

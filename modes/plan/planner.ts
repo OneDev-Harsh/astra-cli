@@ -8,12 +8,13 @@ import { getAgentModel, resolveProviderConfigSafe, wrapModelForStructuredOutput 
 import { ActionTracker } from "../agent/action-tracker";
 import { ToolExecutor } from "../agent/tool-executor";
 import { createAgentTools } from "../agent/agent-tools";
+import { createReadOnlyDocumentTools } from "../agent/document-tools";
 import { defaultAgentConfig } from "../agent/types";
 import type { Plan, PlanStep } from "./types";
 import { createWebTools } from "./web-tools";
 import { withSpinner } from "../../tui/spinner";
 import { ProjectContextLoader } from "../../session/project-context";
-import { buildCompactContextSummary, filterToolsForProfile } from "../stream-helpers.ts";
+import { buildCompactContextSummary, filterToolsForProfile, isDocumentRequest } from "../stream-helpers.ts";
 
 const planSchema = z.object({
   researchSummary: z.string().optional(),
@@ -78,11 +79,17 @@ export async function generatePlan(goal: string): Promise<Plan> {
   const projectContext = ProjectContextLoader.findAndReadContext(config.codebasePath);
 
   const resolvedConfig = resolveProviderConfigSafe();
+  const isDocRequest = isDocumentRequest(goal);
+  const includeReadOnlyDocs =
+    (resolvedConfig?.resolvedToolProfile ?? "full") === "full" || isDocRequest;
   const rawTools = {
     ...createPlannerTools(executor),
+    ...(includeReadOnlyDocs ? createReadOnlyDocumentTools(executor) : {}),
     ...createWebTools(tracker),
   };
-  const tools = filterToolsForProfile(rawTools, resolvedConfig);
+  const tools = filterToolsForProfile(rawTools, resolvedConfig, {
+    isDocumentRequest: isDocRequest,
+  });
   const scopedProjectContext = buildCompactContextSummary(
     projectContext ? ProjectContextLoader.injectContextBlock(projectContext) : null,
     resolvedConfig,

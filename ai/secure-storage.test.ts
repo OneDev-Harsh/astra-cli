@@ -48,7 +48,7 @@ describe("ai/secure-storage encrypted fallback", () => {
     expect(await getStoredSandboxAuthToken()).toBe("tok-12345");
     expect(await getStoredSandboxSigningSecret()).toBe("sec-99999");
 
-    const encFile = path.join(tmpDir, "sandbox.enc");
+    const encFile = path.join(tmpDir, ".secure", "sandbox.enc");
     expect(fs.existsSync(encFile)).toBe(true);
     expect(fs.readFileSync(encFile, "utf8")).not.toContain("sk-or-v1-test-key");
 
@@ -68,7 +68,7 @@ describe("ai/secure-storage encrypted fallback", () => {
 
   test("detects AES-256-GCM ciphertext tampering and truncated auth tags without crashing", async () => {
     await storeSandboxApiKey("sk-or-v1-secret");
-    const encFile = path.join(tmpDir, "sandbox.enc");
+    const encFile = path.join(tmpDir, ".secure", "sandbox.enc");
     const store = JSON.parse(fs.readFileSync(encFile, "utf8")) as Record<string, string>;
     const rawBlob = Buffer.from(store["sandbox-api-key"]!, "base64").toString("utf8");
     const parsed = JSON.parse(rawBlob) as { salt: string; iv: string; tag: string; data: string };

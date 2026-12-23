@@ -9,11 +9,15 @@ import { runMultiAgentMode } from "./multi/orchestrator";
 import { withSpinner } from "../tui/spinner";
 import { beginSession, endSession } from "../session";
 import { ActionTracker } from "./agent/action-tracker";
-import { isBrowserAutomationRequest } from "./stream-helpers.ts";
+import { isBrowserAutomationRequest, isDocumentMutationRequest, isDocumentRequest } from "./stream-helpers.ts";
 
 // Speed optimization: Local fast-path keyword evaluation rules
 export function getFastPathIntent(goal: string): "agent" | "ask" | "plan" | "multi" | null {
     const clean = goal.toLowerCase().trim();
+
+    if (isDocumentRequest(goal)) {
+        return isDocumentMutationRequest(goal) ? "agent" : "ask";
+    }
 
     if (
         isBrowserAutomationRequest(goal) &&

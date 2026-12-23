@@ -8,61 +8,91 @@ describe("cdp-browser connection, page, and service lifecycle", () => {
     await BrowserService.getInstance().shutdown();
   });
 
-  test("CdpConnection multiplexes concurrent out-of-order responses and propagates CDP errors over real WebSocket", async () => {
-    const server = Bun.serve({
-      port: 0,
-      fetch(req, srv) {
-        if (srv.upgrade(req)) return undefined;
-        return new Response("ok");
-      },
-      websocket: {
-        message(ws, raw) {
-          const msg = JSON.parse(typeof raw === "string" ? raw : raw.toString()) as {
-            id: number;
-            method: string;
-          };
-          if (msg.method === "First.delayed") {
-            setTimeout(() => {
-              ws.send(JSON.stringify({ id: msg.id, result: { tag: "first" } }));
-            }, 35);
-          } else if (msg.method === "Second.fast") {
-            ws.send(JSON.stringify({ id: msg.id, result: { tag: "second" } }));
-          } else if (msg.method === "Fail.method") {
-            ws.send(JSON.stringify({ id: msg.id, error: { code: -32000, message: "Target crashed" } }));
-          }
-        },
-      },
-    });
-
-    try {
-      const cdp = await CdpConnection.connect(`ws://127.0.0.1:${server.port}/`, 3_000);
-      expect(cdp.isConnected()).toBe(true);
-
-      const order: string[] = [];
-      const p1 = cdp.send("First.delayed").then((r) => {
-        order.push(r.tag);
-        return r;
-      });
-      const p2 = cdp.send("Second.fast").then((r) => {
-        order.push(r.tag);
-        return r;
-      });
-      const pErr = cdp.send("Fail.method");
-
-      const [r1, r2] = await Promise.all([p1, p2]);
-      expect(r1).toEqual({ tag: "first" });
-      expect(r2).toEqual({ tag: "second" });
-      expect(order).toEqual(["second", "first"]);
-      await expect(pErr).rejects.toThrow("Target crashed");
-
-      // Closing connection rejects any still-pending request cleanly
-      const pending = cdp.send("Never.replies");
-      cdp.close();
-      await expect(pending).rejects.toThrow("CDP connection closed");
-      expect(cdp.isConnected()).toBe(false);
-    } finally {
-      server.stop(true);
+  test("CdpConnection multiplexes concurrent out-of-order responses and propagates CDP errors", async () => {
+    class DuplexCdpWebSocket extends EventTarget {
+      readyState: number = WebSocket.OPEN;
+      constructor() {
+        super();
+        queueMicrotask(() => this.dispatchEvent(new Event("open")));
+      }
+      send(raw: string) {
+        const msg = JSON.parse(raw) as { id: number; method: string };
+        if (msg.method === "First.delayed") {
+          setTimeout(() => {
+            if (this.readyState === WebSocket.OPEN) {
+              this.dispatchEvent(
+                new MessageEvent("message", {
+                  data: JSON.stringify({ id: msg.id, result: { tag: "first" } }),
+                }),
+              );
+            }
+          }, 35);
+        } else if (msg.method === "Second.fast") {
+          queueMicrotask(() => {
+            if (this.readyState === WebSocket.OPEN) {
+              this.dispatchEvent(
+                new MessageEvent("message", {
+                  data: JSON.stringify({ id: msg.id, result: { tag: "second" } }),
+                }),
+              );
+            }
+          });
+        } else if (msg.method === "Fail.method") {
+          queueMicrotask(() => {
+            if (this.readyState === WebSocket.OPEN) {
+              this.dispatchEvent(
+                new MessageEvent("message", {
+                  data: JSON.stringify({
+                    id: msg.id,
+                    error: { code: -32000, message: "Target crashed" },
+                  }),
+                }),
+              );
+            }
+          });
+        }
+      }
+      close() {
+        this.readyState = WebSocket.CLOSED;
+        this.dispatchEvent(new Event("close"));
+      }
     }
+
+    const cdp = await CdpConnection.connect(
+      "ws://127.0.0.1:9222/duplex-mock",
+      3_000,
+      () => new DuplexCdpWebSocket() as unknown as WebSocket,
+    );
+    expect(cdp.isConnected()).toBe(true);
+
+    const order: string[] = [];
+    const p1 = cdp.send("First.delayed").then((r) => {
+      order.push(r.tag);
+      return r;
+    });
+    const p2 = cdp.send("Second.fast").then((r) => {
+      order.push(r.tag);
+      return r;
+    });
+    const pErr = cdp.send("Fail.method").then(
+      () => new Error("expected rejection"),
+      (err: unknown) => err,
+    );
+
+    const [r1, r2, errResult] = await Promise.all([p1, p2, pErr]);
+    expect(r1).toEqual({ tag: "first" });
+    expect(r2).toEqual({ tag: "second" });
+    expect(order).toEqual(["second", "first"]);
+    expect((errResult as Error).message).toContain("Target crashed");
+
+    // Closing connection rejects any still-pending request cleanly
+    const pending = cdp.send("Never.replies").then(
+      () => new Error("expected close rejection"),
+      (err: unknown) => err,
+    );
+    cdp.close();
+    expect(((await pending) as Error).message).toContain("CDP connection closed");
+    expect(cdp.isConnected()).toBe(false);
   });
 
   test("CdpConnection.connect times out cleanly and closes stalled WebSocket", async () => {
@@ -152,7 +182,7 @@ describe("cdp-browser connection, page, and service lifecycle", () => {
 
       // Timeout on missing element rejects deterministically
       await expect(page.waitForSelector("#missing", { state: "visible", timeout: 30 })).rejects.toThrow(
-        "Timed out waiting",
+        "Timeout 30ms waiting",
       );
 
       // BrowserService shutdown resets state cleanly

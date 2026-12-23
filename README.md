@@ -2,7 +2,7 @@
 
 <h1>✦ Astra</h1>
 
-<p><strong>Secure, browser-aware AI coding agent for your terminal — local LLMs, cloud models, staging-first diffs, Playwright automation, and MCP.</strong></p>
+<p><strong>Secure, browser- &amp; document-aware AI coding agent for your terminal — local LLMs, cloud models, staging-first diffs, native Office/PDF editing, CDP browser automation, and MCP.</strong></p>
 
 <p>
   <a href="https://www.npmjs.com/package/astrabot"><img src="https://img.shields.io/npm/v/astrabot?style=for-the-badge&logo=npm&logoColor=white&color=a78bfa&labelColor=111827" alt="npm version" /></a>
@@ -48,9 +48,10 @@ $ astra "fix the session race condition and verify tests"
 
 | Capability | What You Get |
 |---|---|
-| **Staging-First Safety** | Every file create, edit, delete, and queued shell command writes to an in-memory overlay (`ToolExecutor` + `ActionTracker`) — nothing touches disk until you review diffs and approve. |
+| **Staging-First Safety** | Every text edit, binary Office/PDF write (`binaryOverlay`), file delete, and queued command writes to an in-memory overlay (`ToolExecutor` + `ActionTracker`), while mutating `run_command` / `run_background_command` calls go through fail-closed `shell-policy.ts` approval before touching disk. |
+| **Native Office & PDF Tools** | Create, inspect, read, and surgically edit **Word (`.docx`)**, **Excel (`.xlsx`)**, **PowerPoint (`.pptx`)**, and **PDF (`.pdf`)** purely in-memory via Bun-native JS engines — zero LibreOffice or Python required, reviewed through clean structural diff cards. |
 | **Local-First & Cloud-Ready** | First-class support for **Ollama**, **Unsloth**, **llama.cpp**, **LM Studio**, and **vLLM** via `@ai-sdk/openai-compatible`, alongside **OpenRouter** and built-in **Sandbox Mode**. |
-| **Playwright Browser Control** | 26 built-in cross-platform browser automation tools (`chrome` / `msedge` / Chromium) for navigation, DOM snapshots, clicking, typing, form fills, JS eval, and screenshots — auto-attached on demand even in lightweight local profiles. |
+| **Bun-Native CDP Browser Control** | 26 built-in cross-platform browser automation tools (`chrome` / `msedge` / Chromium over WebSocket CDP) for navigation, DOM snapshots, clicking, typing, form fills, JS eval, and screenshots — auto-attached on demand even in lightweight local profiles. |
 | **MCP + Skills Native** | Connects stdio MCP servers from `~/.astra/mcp.json` & `.astra/mcp-config.json`, loads workspace `ASTRA.md` rules automatically, and discovers `SKILL.md` skills across Astra, Cursor, and Claude directories. |
 | **Multi-Agent Teams** | Orchestrates 5 topologies (**Sequential**, **Parallel**, **Hierarchical**, **Collaborative**, **DAG**) across 6 built-in templates and per-agent model overrides. |
 | **Snappy Streaming Terminal** | ANSI-safe live text & reasoning streaming (`<think>` extraction), token/s telemetry, loop detection, fast local session summaries, and instant exit cleanup. |
@@ -144,7 +145,7 @@ Local endpoints default to `toolProfile: "core"` unless `contextWindow >= 32768`
 - Sends **14 essential coding tools** (plus connected MCP servers) instead of all 65+ schemas.
 - Strips decorative borders and caps injected `ASTRA.md`/resumed session context (`1400` chars).
 - Bounds oversized tool outputs (`4,500`–`10,000` chars) so multi-step edits fit comfortably inside small local contexts.
-- **On-demand browser & UI tools**: Mentioning browser tasks (e.g. `"open example.com"`, `"click login"`, `"take a screenshot"`) automatically enables 10 essential Playwright browser tools (`CORE_BROWSER_TOOL_NAMES`) without bloating coding-only runs.
+- **On-demand browser, document & UI tools**: Mentioning browser tasks (e.g. `"open example.com"`, `"click login"`, `"take a screenshot"`) attaches 10 essential CDP browser tools (`CORE_BROWSER_TOOL_NAMES`), and mentioning Office/PDF files attaches the 10 native document tools (`isDocumentRequest()`) automatically — without bloating coding-only runs.
 
 > [!TIP]
 > **Ollama on 8GB VRAM GPUs**: Ollama's `/v1/chat/completions` endpoint ignores per-request `num_ctx`. For smooth multi-step coding sessions, start Ollama with:
@@ -169,11 +170,29 @@ astra --no-think --tool-profile full "open localhost:3000"
 
 | Mode | Command | Mutates? | Step Cap | Purpose |
 |---|---|:---:|:---:|---|
-| **Agent** | `astra "..."` / `astra agent` | Staged | 50 | Autonomous multi-file edits, shell execution, web search, and Playwright browser automation |
-| **Ask** | `astra ask "..."` | No *(optional `.md` export)* | 25 | Strictly read-only codebase Q&A (`read_file`, `grep`, git read, web, skills) |
+| **Agent** | `astra "..."` / `astra agent` | Staged | 50 | Autonomous multi-file edits, native Office/PDF creation & editing, shell policy execution, web search, and CDP browser automation |
+| **Ask** | `astra ask "..."` | No *(optional `.md` export)* | 25 | Strictly read-only codebase & Office/PDF Q&A (`read_file`, `inspect_document`, `read_document`, `grep`, git read, web, skills) |
 | **Plan** | `astra plan "..."` | Staged | 50 / step | Structured JSON planning (1–20 steps with complexity tags), selective execution, single batch review |
 | **Multi-Agent** | `astra multi "..."` | Staged | Role-based | Orchestrates Sequential, Parallel, Hierarchical, Collaborative, or DAG agent teams |
-| **Auto** | `astra -a "..."` / `astra auto` | Depends | Router | Fast-path intent + LLM classifier routing straight to the right mode |
+| **Auto** | `astra -a "..."` / `astra auto` | Depends | Router | Fast-path intent + LLM classifier routing doc create/edit & browser tasks -> Agent, Q&A -> Ask |
+
+---
+
+## Document Creation & Editing (DOCX, XLSX, PPTX, PDF)
+
+Astra natively creates, inspects, reads (paginated), and losslessly edits **Word (`.docx`)**, **Excel (`.xlsx`)**, **PowerPoint (`.pptx`)**, and **PDF (`.pdf`)** files using pure-JS/TS engines dynamically imported only on demand (`core/documents/`):
+
+- **Word (`.docx`)**: Create reports with headings, tables, callouts, lists, headers/footers, and workspace images; surgically find/replace across split XML runs, insert after headings, edit table cells, and update metadata while preserving existing styles.
+- **Excel (`.xlsx`)**: Build styled multi-sheet workbooks with formulas, number formats, frozen headers, auto-filters, and dropdown validation; edit cells, rows, sheets, and formulas in-place without disturbing existing tabs.
+- **PowerPoint (`.pptx`)**: Generate themed 16:9 decks (`title`, `bullets`, `two_column`, `table`, `chart`, `metrics`, `quote`, `blank`) with speaker notes; surgically edit text, speaker notes, slide order, deletions, and appended slides while preserving slide masters and true `p:sldIdLst` ordering.
+- **PDF (`.pdf`)**: Build structured multi-page PDFs purely via `pdf-lib` (or rich self-contained HTML via CDP `Page.printToPDF`); inspect outlines/forms via `unpdf`, merge/extract/reorder/rotate/delete pages, add watermarks/overlays, and fill or flatten AcroForm fields.
+
+```bash
+# Create & edit Office/PDF files through binary staging diff review
+astra "Create a Q4 budget workbook at reports/budget.xlsx with formulas and a Summary sheet"
+astra "Inspect decks/pitch.pptx, update Q3 to Q4 across all slides, and add speaker notes to slide 2"
+astra ask "Summarize the key findings and form fields in specs/architecture.pdf"
+```
 
 ---
 
@@ -182,19 +201,19 @@ astra --no-think --tool-profile full "open localhost:3000"
 No mutation ever hits disk unreviewed. File edits stay isolated in `ToolExecutor` until you confirm:
 
 ```text
-  Agent mutation tool (create_file / replace_in_file / modify_file / delete_file / execute_shell)
-         │
-         ▼
-  [ Path Guard ] ──▶ Workspace root confinement + exclude checks (node_modules, .git, dist, .env*)
-         │
-         ▼
-  [ Overlay    ] ──▶ Map<string, string> + Set<string> + ActionTracker append-only audit log
-         │
-         ▼
-  [ Review UI  ] ──▶ Approve all  ·  Review one by one (unified diff)  ·  Cancel (discard all)
-         │
+  Text mutation (create_file / replace_in_file / ...)   OR   Binary doc (create_* / edit_*)
+         │                                                           │
+         ▼                                                           ▼
+  [ Text Overlay (UTF-8) ]                                  [ Binary Overlay (Uint8Array) ]
+  [ Path & Exclude Guard ]                                  [ 50MB + Zip-Bomb + Path Guard ]
+         └──────────────────────────┬────────────────────────────────┘
+                                    ▼
+  [ ActionTracker & Review UI ] ──▶ Unified text diff OR structural binary summary card
+         │                          Approve all · Review one by one · Cancel (discard all)
          ▼ (on approval)
-  applyApprovedFromTracker() ──▶ Disk writes + action history (~/.astra/history/actions.jsonl)
+  applyApprovedFromTracker() ──▶ Atomic disk writes + metadata-only history (~/.astra/history/actions.jsonl)
+
+  (Plus `shell-policy.ts`: mutating/chained `run_command` & `run_background_command` require inline confirmation)
 ```
 
 ---
@@ -218,6 +237,7 @@ astra agent|ask|plan|multi|auto    # Mode subcommands
 --base-url <url>                   # Override OpenAI-compatible local base URL
 --no-think                         # Disable thinking/reasoning tokens on local models
 --tool-profile <auto|core|full>    # Override tool registration scope
+--shell-policy <ask|allow-readonly|allow-all>  # Shell execution confirmation policy
 
 # Local LLMs & Profiles
 astra local | astra local setup    # Streamlined local server auto-discovery & TTFT wizard
@@ -311,16 +331,17 @@ Provider resolution follows strict 5-tier precedence: **CLI flags** → **Shell 
 
 ---
 
-## Tool Catalog (65+ Tools)
+## Tool Catalog (75+ Tools)
 
 <details>
-<summary>Inspect all built-in tools (File System, Shell, Git, UI, Web, Browser, Session &amp; MCP)</summary>
+<summary>Inspect all built-in tools (File System, Documents, Shell, Git, UI, Web, Browser, Session &amp; MCP)</summary>
 
 - **File System (13)**: `read_file`, `read_multiple_files`, `create_file`, `modify_file`, `replace_in_file` (`replaceAll`), `append_to_file`, `insert_at_line`, `delete_file`, `create_folder`, `list_files`, `search_files`, `grep`, `analyze_codebase`
+- **Native Documents — DOCX, XLSX, PPTX, PDF (10)**: `inspect_document`, `read_document`, `create_word_doc`, `edit_word_doc`, `create_excel_workbook`, `edit_excel_workbook`, `create_presentation`, `edit_presentation`, `create_pdf_doc`, `edit_pdf_doc`
 - **Shell & Testing (7)**: `run_command`, `run_background_command`, `execute_shell` (queued), `run_tests`, `run_test_file`, `lint_project`, `format_project`
 - **Git & Project (7)**: `git_status`, `git_diff`, `git_log`, `read_package_json`, `detect_framework`, `query_global_design_system`, `fetch_premium_ui_component` (`shadcn/ui`)
 - **Web, Planning, Staging, Skills & Session (12)**: `web_search`, `web_crawl`, `fetch_url`, `create_plan`, `get_plan`, `show_pending_changes`, `discard_changes`, `list_skills`, `read_skill`, `session_status`, `session_search`, `session_resume_context`
-- **Playwright Browser Automation (26)**: `browser_navigate`, `browser_go_back`, `browser_go_forward`, `browser_reload`, `browser_snapshot`, `browser_get_text`, `browser_get_html`, `browser_click`, `browser_type`, `browser_press_key`, `browser_hover`, `browser_select`, `browser_checkbox`, `browser_fill_form`, `browser_wait`, `browser_wait_for_element`, `browser_wait_for_url`, `browser_scroll`, `browser_scroll_to_element`, `browser_take_screenshot`, `browser_evaluate`, `browser_new_tab`, `browser_switch_tab`, `browser_list_tabs`, `browser_set_viewport`, `browser_close`
+- **Bun-Native CDP Browser Automation (26)**: `browser_navigate`, `browser_go_back`, `browser_go_forward`, `browser_reload`, `browser_snapshot`, `browser_get_text`, `browser_get_html`, `browser_click`, `browser_type`, `browser_press_key`, `browser_hover`, `browser_select`, `browser_checkbox`, `browser_fill_form`, `browser_wait`, `browser_wait_for_element`, `browser_wait_for_url`, `browser_scroll`, `browser_scroll_to_element`, `browser_take_screenshot`, `browser_evaluate`, `browser_new_tab`, `browser_switch_tab`, `browser_list_tabs`, `browser_set_viewport`, `browser_close`
 - **MCP Management (4 + dynamic server tools)**: `list_mcp_servers`, `add_mcp_server`, `remove_mcp_server`, `invoke_mcp_tool`
 
 </details>
@@ -333,7 +354,7 @@ Provider resolution follows strict 5-tier precedence: **CLI flags** → **Shell 
 # 1. Surgical multi-file bug fix with diff review
 astra "Find the race condition in session/session-manager.ts and session/store.ts and apply a minimal fix."
 
-# 2. Playwright browser automation (auto-attaches browser tools even on local core models)
+# 2. CDP browser automation (auto-attaches browser tools even on local core models)
 astra "Navigate to https://news.ycombinator.com, screenshot the page, and save the top 10 stories to hn.json."
 
 # 3. Coordinated multi-agent review pipeline
@@ -345,7 +366,7 @@ astra -m multi "Find all TODOs, resolve safe cleanups with minimal edits, and ve
 ## Development & Architecture
 
 ```bash
-bun test              # 96 tests across 16 suites
+bun test              # 138 tests across 30 suites
 bun run typecheck     # Strict TypeScript check (`tsc --noEmit`)
 bun run build         # Bundle entrypoint into dist/ (`--target bun --packages external`)
 ```
@@ -363,8 +384,8 @@ astrabot/
 ├── bin/astra                # Executable entrypoint (#!/usr/bin/env bun)
 ├── ai/                      # Registry, OpenRouter, Sandbox & Local OpenAI-compatible adapters
 ├── config/                  # 5-tier JSON/JSONC loader, {env:}/{file:} vars & schema validation
-├── core/                    # Rotating error logger & error-classifying retry engine
-├── modes/                   # auto, agent (overlay + Playwright), ask, plan, multi, mcp & setup
+├── core/                    # Rotating error logger, retry engine & pure-JS document engines (DOCX/XLSX/PPTX/PDF)
+├── modes/                   # auto, agent (overlay, shell-policy, CDP browser, document tools), ask, plan, multi, mcp & setup
 ├── session/                 # Store, debounced cache, JSONL action history & ASTRA.md loader
 ├── tui/                     # ANSI-safe streaming spinner, terminal markdown & wakeup banner
 ├── .skills/                 # Built-in SKILL.md playbooks
@@ -372,7 +393,7 @@ astrabot/
 └── tests/                   # CLI integration smoke tests
 ```
 
-Core dependencies: `ai` (`^6.0.209`), `@openrouter/ai-sdk-provider`, `@ai-sdk/openai-compatible` (`^2.0.96`), `@ai-sdk/mcp`, `@modelcontextprotocol/sdk`, `playwright`, `@mendable/firecrawl-js`, `@clack/prompts`, `commander`, `chalk`, `figlet`, `marked`, `marked-terminal`, `diff`, `dotenv`. Optional: `keytar`.
+Core dependencies: `ai` (`^6.0.209`), `@openrouter/ai-sdk-provider`, `@ai-sdk/openai-compatible` (`^2.0.96`), `@ai-sdk/mcp`, `@modelcontextprotocol/sdk`, `@mendable/firecrawl-js`, `@clack/prompts`, `commander`, `chalk`, `figlet`, `marked`, `marked-terminal`, `diff`, `dotenv`, `docx`, `exceljs`, `pptxgenjs`, `pdf-lib`, `unpdf`, `jszip`, `fast-xml-parser`. Optional: `keytar`.
 
 </details>
 
@@ -384,7 +405,8 @@ Core dependencies: `ai` (`^6.0.209`), `@openrouter/ai-sdk-provider`, `@ai-sdk/op
 - [x] Streaming token output, live telemetry & ANSI-safe terminal UI
 - [x] Layered JSON/JSONC configuration (`astra.json` / `astra.jsonc`) & `{env:}` / `{file:}` substitution
 - [x] Sandbox Mode (`openrouter/free`, OS keychain / AES-256-GCM & OpenRouter fallback)
-- [x] Playwright browser automation (26 tools, auto-attached on demand for local models)
+- [x] Native Word (`.docx`), Excel (`.xlsx`), PowerPoint (`.pptx`) & PDF (`.pdf`) creation, inspection & surgical editing
+- [x] Bun-native CDP browser automation (26 tools, auto-attached on demand for local models)
 - [x] Model Context Protocol (MCP v2) & Skills system
 - [x] Persistent sessions, cross-session JSONL action history & workspace `ASTRA.md` memory
 - [ ] Telegram mode

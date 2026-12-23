@@ -5,6 +5,7 @@ import { getAgentModel, withAiRetry, getRetryConfig, resolveProviderConfigSafe }
 import { ActionTracker } from "../agent/action-tracker";
 import { ToolExecutor } from "../agent/tool-executor";
 import { createAgentTools } from "../agent/agent-tools";
+import { createReadOnlyDocumentTools } from "../agent/document-tools";
 import { defaultAgentConfig } from "../agent/types";
 import { runApprovalFlow } from "../agent/approval";
 import { createWebTools } from "../plan/web-tools";
@@ -13,6 +14,7 @@ import type { SpinnerContext, LanguageModelUsage } from "../../tui/spinner";
 import {
     buildCompactContextSummary,
     filterToolsForProfile,
+    isDocumentRequest,
     streamAgentResponse,
 } from "../stream-helpers.ts";
 import {
@@ -56,9 +58,11 @@ export function createAskTools(
     executor: ToolExecutor,
     tracker: ActionTracker,
     codebasePath: string,
+    options?: { includeReadOnlyDocs?: boolean },
 ) {
     return {
         ...createReadOnlyTools(executor),
+        ...(options?.includeReadOnlyDocs !== false ? createReadOnlyDocumentTools(executor) : {}),
         ...createWebTools(tracker),
         ...createSessionTools(codebasePath),
     };
@@ -184,16 +188,26 @@ export async function runAskMode(preCapturedGoal?: string) {
         recordUserMessage(sessionEntry.id, goal.trim());
 
         const resolvedConfig = resolveProviderConfigSafe();
+        const isDocRequest = isDocumentRequest(goal);
+        const includeReadOnlyDocs =
+            (resolvedConfig?.resolvedToolProfile ?? "full") === "full" || isDocRequest;
         const showReasoning = (resolvedConfig?.thinking ?? "auto") !== "off";
 
-        const rawTools = createAskTools(executor, tracker, config.codebasePath);
-        const tools = filterToolsForProfile(rawTools, resolvedConfig);
+        const rawTools = createAskTools(executor, tracker, config.codebasePath, {
+            includeReadOnlyDocs,
+        });
+        const tools = filterToolsForProfile(rawTools, resolvedConfig, {
+            isDocumentRequest: isDocRequest,
+        });
         const scopedContext = buildCompactContextSummary(contextSummary, resolvedConfig);
 
         const instructions = [
             scopedContext ?? "",
             `Workspace root: ${config.codebasePath}`,
             "You are operating in a READ-ONLY context. File changes, tool installations, or command executions are disabled.",
+            includeReadOnlyDocs
+                ? "Read-only document tools ('inspect_document', 'read_document') are available for .docx, .xlsx, .pptx, and .pdf files."
+                : "",
             customAstraInstruction,
         ]
             .filter(Boolean)

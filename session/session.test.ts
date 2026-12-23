@@ -142,9 +142,10 @@ describe("session subsystem", () => {
         autoResume: true,
       });
       expect(resumed.autoResumed).toBe(true);
-      expect(resumed.entry.id).toBe(started.entry.id);
-      expect(resumed.contextSummary).toContain("[USER]: Check token expiry");
-      expect(resumed.contextSummary).toContain("[ASTRA]: Inspecting auth middleware");
+      expect(resumed.resumedFrom?.id).toBe(started.entry.id);
+      expect(resumed.entry.previousSessionId).toBe(started.entry.id);
+      expect(resumed.contextSummary).toContain("[User] Check token expiry");
+      expect(resumed.contextSummary).toContain("[Agent] Inspecting auth middleware");
 
       const tracker = new ActionTracker();
       tracker.log({
@@ -161,7 +162,7 @@ describe("session subsystem", () => {
       expect(finished?.status).toBe("completed");
       expect(finished?.appliedActions).toBe(1);
       expect(finished?.touchedFiles).toContain("src/auth.ts");
-      expect(finished?.summary).toContain("Modified");
+      expect(finished?.summary).toContain("1 modified");
       expect(fetchCalls).toBe(0);
     } finally {
       globalThis.fetch = originalFetch;
