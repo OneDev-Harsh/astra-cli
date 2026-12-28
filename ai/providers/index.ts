@@ -16,6 +16,13 @@ export {
   normalizeOpenAIBaseUrl,
 } from "./presets.ts";
 export {
+  IncrementalReasoningSplitter,
+  recoverTrappedResponse,
+  createRobustReasoningMiddleware,
+  type ReasoningSplitterEvent,
+  type TrappedResponseRecovery,
+} from "./reasoning-parser.ts";
+export {
   buildLocalFetch,
   createLocalLanguageModel,
   wrapModelForStructuredOutput,

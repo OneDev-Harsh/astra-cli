@@ -55,7 +55,8 @@ $ astra "fix the session race condition and verify tests"
 | **MCP + Skills Native** | Connects stdio MCP servers from `~/.astra/mcp.json` & `.astra/mcp-config.json`, loads workspace `ASTRA.md` rules automatically, and discovers `SKILL.md` skills across Astra, Cursor, and Claude directories. |
 | **Local-First RAG & Durable Memory** | Unified `bun:sqlite` WAL database (`memory.db`) indexing code/docs into FTS5 + optional CPU-only embeddings (`search_workspace`), paired with secret-filtered persistent user memories (`recall_memory`, `save_memory`) and unbounded session history. |
 | **Multi-Agent Teams** | Orchestrates 5 topologies (**Sequential**, **Parallel**, **Hierarchical**, **Collaborative**, **DAG**) across 6 built-in templates and per-agent model overrides. |
-| **Snappy Streaming Terminal** | ANSI-safe live text & reasoning streaming (`<think>` extraction), token/s telemetry, loop detection, fast local session summaries, and instant exit cleanup. |
+| **Dual TUI & Autonomous Goals** | Choose calm **`legacy`** interactive CLI (default) or **`--ui enhanced`** differential pure-TS TUI with anchored multi-line command box, scrollable `/` palette, in-TUI modals, continuous multi-turn session memory, and Antigravity-style SQLite checklists that auto-populate, pause (`[||]`), and auto-clear cleanly on completion. |
+| **Snappy Streaming Terminal** | ANSI-safe live text & reasoning streaming (dual-channel `<think>` splitter + unclosed-response rescue + monotonic elapsed timers), token/s telemetry, loop detection, fast local session summaries, and instant exit cleanup. |
 
 ---
 
@@ -146,7 +147,7 @@ Local endpoints default to `toolProfile: "core"` unless `contextWindow >= 32768`
 - Sends **14 essential coding tools** (plus connected MCP servers) instead of all 65+ schemas.
 - Strips decorative borders and caps injected `ASTRA.md`/resumed session context (`1400` chars).
 - Bounds oversized tool outputs (`4,500`–`10,000` chars) so multi-step edits fit comfortably inside small local contexts.
-- **On-demand browser, document & UI tools**: Mentioning browser tasks (e.g. `"open example.com"`, `"click login"`, `"take a screenshot"`) attaches 10 essential CDP browser tools (`CORE_BROWSER_TOOL_NAMES`), and mentioning Office/PDF files attaches the 10 native document tools (`isDocumentRequest()`) automatically — without bloating coding-only runs.
+- **On-demand browser, document & UI tools**: Mentioning browser tasks (e.g. `"open example.com"`, `"click login"`, `"take a screenshot"`) attaches 10 essential CDP browser tools (`CORE_BROWSER_TOOL_NAMES`), and mentioning Office/PDF files attaches format-scoped native document tools (`detectRequestedDocumentFormats()`, 4 tools for a single format instead of all 10) automatically — without bloating coding-only runs.
 
 > [!TIP]
 > **Ollama on 8GB VRAM GPUs**: Ollama's `/v1/chat/completions` endpoint ignores per-request `num_ctx`. For smooth multi-step coding sessions, start Ollama with:
@@ -239,6 +240,7 @@ astra agent|ask|plan|multi|auto    # Mode subcommands
 --no-think                         # Disable thinking/reasoning tokens on local models
 --tool-profile <auto|core|full>    # Override tool registration scope
 --shell-policy <ask|allow-readonly|allow-all>  # Shell execution confirmation policy
+--ui <legacy|enhanced>             # Choose terminal UI mode (default: legacy; non-TTY stays legacy)
 
 # Local LLMs & Profiles
 astra local | astra local setup    # Streamlined local server auto-discovery & TTFT wizard
@@ -253,12 +255,33 @@ astra memory [list|add|search|forget|clear]  # Manage secret-filtered persistent
 astra index [path|status|rebuild|clear]      # Build & inspect on-device Hybrid RAG workspace index
 
 # Setup, Sandbox & Utilities
+astra --ui enhanced                # Launch anchored pure-TS Enhanced TUI with persistent goals & slash box
 astra wakeup                       # Interactive ASCII banner & interrupted session resume check
 astra setup                        # Top-level setup wizard (Local LLM / OpenRouter / Sandbox)
 astra sandbox                      # Activate remote Sandbox Mode (`openrouter/free`, OS keychain/AES-256-GCM)
 astra play                         # Launch 6 built-in retro browser arcade games on :4321
 astra reset                        # Purge all stored ~/.astra config, sessions & credentials
 ```
+
+</details>
+
+<details>
+<summary>Dual Terminal UI (<code>legacy</code> &amp; <code>enhanced</code>) &amp; Interactive Slash Commands</summary>
+
+Astra supports two interactive terminal experiences selectable via `--ui legacy|enhanced`, `ASTRA_UI_MODE`, `astra.json` (`ui.mode`), or switched live with **`Tab`** / **`F2`** / **`/ui`**:
+
+- **`legacy`** *(default)*: Classic scrollback + `@clack/prompts` workflow with **Slash Command** access from `astra wakeup` -> CLI Mode. Non-TTY / piped commands stay safely on `legacy`.
+- **`enhanced`**: Flicker-free pure-TS differential renderer (`\x1b[?2026h`..`\x1b[?2026l`) featuring Astra's glittering-stars welcome banner, minimal Focus Rail (`GOALS` with progress-bar-free ASCII hierarchy `[x]` / spinner / `[||]` pause & active-centered overflow windowing + auto-clear on completion, `CONTEXT`, `ACTIVITY`; optional `metrics`/`sessionMeta`/`shortcuts` off unless enabled), monotonic `[thinking]` elapsed timers, in-TUI diff/shell approval modals, and an anchored multi-line prompt/command box (`Shift+Enter`, bracketed paste, trailing `\`, virtualized scrollable `/` command palette with `Up`/`Down`/`PageUp`/`PageDown`, `Esc`/`Ctrl+C` generation interrupt).
+
+| Command | Action |
+|---|---|
+| `/ui [legacy\|enhanced\|sidebar\|banner\|widget\|density]` | Switch UI live or tune/persist layout widgets |
+| `/goal` (`/goals`) `add\|step\|start\|done\|block\|rm\|clear\|history\|list` | Manage active SQLite checklist or view auto-cleared `/goals history` |
+| `/mode <agent\|ask\|plan\|auto\|multi>` | Switch interaction mode in-place |
+| `/profile [list\|use <name>]` · `/model [set <id>\|list]` | Inspect or switch saved profiles and active models |
+| `/think <auto\|on\|off\|toggle>` · `/local` · `/sandbox` | Toggle reasoning display/kwargs or scan local LLM runtimes |
+| `/memory` · `/index` · `/session [new\|resume <id>]` · `/diff` · `/status` | Query SQLite memories, RAG index, continuous multi-turn sessions, diff, or health |
+| `/config` · `/setup` · `/clear` · `/help` · `/exit` | Reload config, suspend into setup wizard, clear view, help, or exit |
 
 </details>
 
@@ -307,6 +330,7 @@ Provider resolution follows strict 5-tier precedence: **CLI flags** → **Shell 
 | `FIRECRAWL_API_KEY` | Enables Firecrawl for `web_search` / `web_crawl` (falls back to DuckDuckGo + `fetch()`) |
 | `SKILLS_DIRS` | Semicolon-separated extra `SKILL.md` directories |
 | `ASTRA_CONFIG_DIR` / `ASTRA_CONFIG` / `ASTRA_CONFIG_CONTENT` | Custom config home, overlay file path, or inline JSON/JSONC |
+`ASTRA_UI_MODE` | Default UI mode override (`legacy` or `enhanced`) |
 
 #### Retry Overrides
 | Variable | Default | Description |
@@ -320,7 +344,7 @@ Provider resolution follows strict 5-tier precedence: **CLI flags** → **Shell 
 | `~/.astra/.env` | Secrets (`OPENROUTER_API_KEY`, `ASTRA_LOCAL_API_KEY`, `FIRECRAWL_API_KEY`) |
 | `~/.astra/astra.json` & `./astra.json[c]` | Global & workspace layered JSON/JSONC configuration |
 | `~/.astra/mcp.json` & `.astra/mcp-config.json` | Global & project stdio MCP server definitions |
-| `~/.astra/memory.db` & `~/.astra/history/actions.jsonl` | Unified SQLite WAL database (sessions, FTS5 search, RAG chunks, durable `user_memories`) + append-only action log |
+| `~/.astra/memory.db` & `~/.astra/history/actions.jsonl` | Unified SQLite WAL database (`sessions`, `session_turns`, `session_goals`, `session_goal_steps`, `file_chunks`, `user_memories`) + append-only action log |
 | `~/.astra/.secure/sandbox.enc` | AES-256-GCM fallback sandbox credentials (when `keytar` OS keychain unavailable) |
 | `~/.astra/logs/astra.log` | Rotating error logger (5 MiB max, 3 backups) |
 
@@ -346,7 +370,7 @@ Provider resolution follows strict 5-tier precedence: **CLI flags** → **Shell 
 - **Hybrid RAG & User Memory (3)**: `search_workspace`, `recall_memory`, `save_memory` *(read-only Ask Mode omits `save_memory`)*
 - **Shell & Testing (7)**: `run_command`, `run_background_command`, `execute_shell` (queued), `run_tests`, `run_test_file`, `lint_project`, `format_project`
 - **Git & Project (7)**: `git_status`, `git_diff`, `git_log`, `read_package_json`, `detect_framework`, `query_global_design_system`, `fetch_premium_ui_component` (`shadcn/ui`)
-- **Web, Planning, Staging, Skills & Session (12)**: `web_search`, `web_crawl`, `fetch_url`, `create_plan`, `get_plan`, `show_pending_changes`, `discard_changes`, `list_skills`, `read_skill`, `session_status`, `session_search`, `session_resume_context`
+- **Web, Planning, Goals, Staging, Skills & Session (13)**: `manage_goals` (declarative `sync` SQLite checklist), `web_search`, `web_crawl`, `fetch_url`, `create_plan`, `get_plan`, `show_pending_changes`, `discard_changes`, `list_skills`, `read_skill`, `session_status`, `session_search`, `session_resume_context`
 - **Bun-Native CDP Browser Automation (26)**: `browser_navigate`, `browser_go_back`, `browser_go_forward`, `browser_reload`, `browser_snapshot`, `browser_get_text`, `browser_get_html`, `browser_click`, `browser_type`, `browser_press_key`, `browser_hover`, `browser_select`, `browser_checkbox`, `browser_fill_form`, `browser_wait`, `browser_wait_for_element`, `browser_wait_for_url`, `browser_scroll`, `browser_scroll_to_element`, `browser_take_screenshot`, `browser_evaluate`, `browser_new_tab`, `browser_switch_tab`, `browser_list_tabs`, `browser_set_viewport`, `browser_close`
 - **MCP Management (4 + dynamic server tools)**: `list_mcp_servers`, `add_mcp_server`, `remove_mcp_server`, `invoke_mcp_tool`
 
@@ -372,7 +396,7 @@ astra -m multi "Find all TODOs, resolve safe cleanups with minimal edits, and ve
 ## Development & Architecture
 
 ```bash
-bun test              # 167 tests across 38 suites
+bun test              # Run full unit & integration test suite
 bun run typecheck     # Strict TypeScript check (`tsc --noEmit`)
 bun run build         # Bundle entrypoint into dist/ (`--target bun --packages external`)
 ```
@@ -391,9 +415,9 @@ astrabot/
 ├── ai/                      # Registry, OpenRouter, Sandbox & Local OpenAI-compatible adapters
 ├── config/                  # 5-tier JSON/JSONC loader, {env:}/{file:} vars & schema validation
 ├── core/                    # Rotating logger, retry engine, document engines, Hybrid RAG & secret-safe memory
-├── modes/                   # auto, agent (overlay, shell-policy, CDP browser, document & memory tools), ask, plan, multi, mcp & setup
-├── session/                 # SQLite WAL engine (`memory.db`), 3-tier context builder, action history & ASTRA.md loader
-├── tui/                     # ANSI-safe streaming spinner, terminal markdown & wakeup banner
+├── modes/                   # auto, agent (overlay, shell-policy, CDP browser, document, memory & goal tools), ask, plan, multi, mcp & setup
+├── session/                 # SQLite WAL engine (`memory.db`, persistent goals), 3-tier context builder, action history & ASTRA.md loader
+├── tui/                     # Dual TUI (`ui-adapter`, `legacy-adapter`, `enhanced/` differential shell, `commands/` slash registry, `spinner`, `wakeup`)
 ├── .skills/                 # Built-in SKILL.md playbooks
 ├── game/                    # 6 HTML canvas arcade mini-games (`astra play`)
 └── tests/                   # CLI integration smoke tests
@@ -414,7 +438,8 @@ Core dependencies: `ai` (`^6.0.209`), `@openrouter/ai-sdk-provider`, `@ai-sdk/op
 - [x] Native Word (`.docx`), Excel (`.xlsx`), PowerPoint (`.pptx`) & PDF (`.pdf`) creation, inspection & surgical editing
 - [x] Bun-native CDP browser automation (26 tools, auto-attached on demand for local models)
 - [x] Model Context Protocol (MCP v2) & Skills system
-- [x] Persistent sessions, cross-session SQLite/JSONL action history, Hybrid RAG (`search_workspace`), durable secret-filtered `user_memories`, & workspace `ASTRA.md` context pipeline
+- [x] Persistent multi-turn sessions, cross-session SQLite/JSONL action history, Hybrid RAG (`search_workspace`), durable secret-filtered `user_memories`, Antigravity-style auto-clearing SQLite Goals, & workspace `ASTRA.md` context pipeline
+- [x] Dual `legacy` / `enhanced` terminal UI with flickering-free diff renderer, monotonic `[thinking]` timers, and scrollable `/` command palette
 - [ ] Telegram mode
 - [ ] Undo/redo replay from `actions.jsonl`
 - [ ] Per-mode tool allowlists & per-mode default model routing

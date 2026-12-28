@@ -18,6 +18,9 @@ export {
   LOCAL_PRESETS,
   LocalProviderError,
   findLocalProviderError,
+  IncrementalReasoningSplitter,
+  recoverTrappedResponse,
+  createRobustReasoningMiddleware,
 } from "./providers/index.ts";
 export type {
   ModelOverride,

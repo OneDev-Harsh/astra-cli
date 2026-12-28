@@ -286,6 +286,56 @@
       },
       "additionalProperties": true
     },
+    "ui": {
+      "type": "object",
+      "description": "Dual TUI display mode (legacy | enhanced) and minimal widget defaults.",
+      "properties": {
+        "mode": { "enum": ["legacy", "enhanced"], "default": "legacy" },
+        "density": { "enum": ["comfortable", "compact"], "default": "comfortable" },
+        "banner": {
+          "type": "object",
+          "properties": {
+            "show": { "type": "boolean", "default": true },
+            "align": { "enum": ["left", "center"], "default": "center" },
+            "glitter": { "type": "boolean", "default": true },
+            "collapseOnFirstPrompt": { "type": "boolean", "default": true }
+          },
+          "additionalProperties": true
+        },
+        "sidebar": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean", "default": true },
+            "position": { "enum": ["right", "left"], "default": "right" },
+            "widthPercent": { "type": "integer", "minimum": 15, "maximum": 50, "default": 28 },
+            "minTerminalCols": { "type": "integer", "minimum": 60, "default": 100 }
+          },
+          "additionalProperties": true
+        },
+        "widgets": {
+          "type": "object",
+          "properties": {
+            "goals": { "type": "boolean", "default": true },
+            "context": { "type": "boolean", "default": true },
+            "activity": { "type": "boolean", "default": true },
+            "metrics": { "type": "boolean", "default": false },
+            "sessionMeta": { "type": "boolean", "default": false },
+            "shortcuts": { "type": "boolean", "default": false }
+          },
+          "additionalProperties": true
+        },
+        "stream": {
+          "type": "object",
+          "properties": {
+            "showThinking": { "enum": ["collapsed", "expanded", "hidden"], "default": "collapsed" },
+            "showToolOutput": { "enum": ["summary", "full", "minimal"], "default": "summary" },
+            "timestamps": { "type": "boolean", "default": false }
+          },
+          "additionalProperties": true
+        }
+      },
+      "additionalProperties": true
+    },
     "experimental": {
       "type": "object",
       "additionalProperties": true

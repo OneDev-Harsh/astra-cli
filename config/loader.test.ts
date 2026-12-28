@@ -13,6 +13,8 @@ import {
   parseConfigText,
   parseDotEnv,
   reloadConfig,
+  resolveUiConfig,
+  setRuntimeUiModeOverride,
   stripJsoncComments,
   updateGlobalConfig,
 } from "./loader.ts";
@@ -320,5 +322,56 @@ describe("updateGlobalConfig", () => {
     expect(updated.profiles?.["local-ollama"]?.model).toBe("qwen3.5:9b");
 
     delete process.env.ASTRA_LOCAL_API_KEY;
+  });
+
+  test("resolves UI config minimal defaults, layered partial overrides, ASTRA_UI_MODE, and runtime flag precedence", () => {
+    const prevUiEnv = process.env.ASTRA_UI_MODE;
+    try {
+      delete process.env.ASTRA_UI_MODE;
+      setRuntimeUiModeOverride(undefined);
+      reloadConfig();
+
+      const defaults = resolveUiConfig();
+      expect(defaults.mode).toBe("legacy");
+      expect(defaults.widgets).toEqual({
+        goals: true,
+        context: true,
+        activity: true,
+        metrics: false,
+        sessionMeta: false,
+        shortcuts: false,
+      });
+
+      // Global partial UI config overrides widgets & mode without resetting unrelated fields
+      fs.writeFileSync(
+        path.join(CONFIG_DIR, "astra.json"),
+        JSON.stringify({
+          ui: {
+            mode: "enhanced",
+            widgets: { metrics: true },
+            banner: { align: "left" },
+          },
+        }),
+      );
+      reloadConfig();
+      const fromFile = resolveUiConfig();
+      expect(fromFile.mode).toBe("enhanced");
+      expect(fromFile.widgets.goals).toBe(true);
+      expect(fromFile.widgets.metrics).toBe(true);
+      expect(fromFile.widgets.shortcuts).toBe(false);
+      expect(fromFile.banner.align).toBe("left");
+      expect(fromFile.banner.glitter).toBe(true);
+
+      // ASTRA_UI_MODE beats file config, and CLI runtime override beats ASTRA_UI_MODE
+      process.env.ASTRA_UI_MODE = "legacy";
+      expect(resolveUiConfig().mode).toBe("legacy");
+      setRuntimeUiModeOverride("enhanced");
+      expect(resolveUiConfig().mode).toBe("enhanced");
+      expect(resolveUiConfig("legacy").mode).toBe("legacy");
+    } finally {
+      setRuntimeUiModeOverride(undefined);
+      if (prevUiEnv === undefined) delete process.env.ASTRA_UI_MODE;
+      else process.env.ASTRA_UI_MODE = prevUiEnv;
+    }
   });
 });

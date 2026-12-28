@@ -2,12 +2,16 @@ import { asSchema, type ToolCallRepairFunction, type ToolSet } from "ai";
 import chalk from "chalk";
 import {
   LocalProviderError,
+  IncrementalReasoningSplitter,
   findLocalProviderError,
   isLocalProvider,
+  recoverTrappedResponse,
   type ResolvedProviderConfig,
 } from "../ai/index.ts";
 import type { DocumentFormat } from "../core/documents/types.ts";
+import type { ChatTurnMessage } from "../session/conversation-memory.ts";
 import type { SpinnerContext } from "../tui/spinner.ts";
+import type { UiAdapter } from "../tui/ui-adapter.ts";
 
 export type { DocumentFormat };
 
@@ -27,6 +31,7 @@ const CORE_CODING_TOOL_NAMES = new Set([
   "search_workspace",
   "recall_memory",
   "save_memory",
+  "manage_goals",
   "web_search",
   "fetch_url",
 ]);
@@ -339,56 +344,180 @@ export function buildCompactContextSummary(
  */
 export async function streamAgentResponse(
   agent: {
-    stream: (opts: {
-      prompt: string;
-      onStepFinish?: (step: { toolCalls: any[]; usage?: any }) => void;
-      onError?: (event: { error: unknown }) => void;
-    }) => Promise<{ fullStream: AsyncIterable<any> }>;
+    stream: (
+      opts: (
+        | { prompt: string; messages?: never }
+        | { messages: ChatTurnMessage[]; prompt?: never }
+      ) & {
+        abortSignal?: AbortSignal;
+        onStepFinish?: (step: { toolCalls: any[]; usage?: any }) => void;
+        onError?: (event: { error: unknown }) => void;
+      },
+    ) => Promise<{ fullStream: AsyncIterable<any> }>;
   },
-  prompt: string,
+  input: string | ChatTurnMessage[],
   ctx: SpinnerContext,
   options: {
     showReasoning: boolean;
     onStepFinish: (step: { toolCalls: any[]; usage?: any }) => void;
     resolvedConfig?: ResolvedProviderConfig | null;
+    abortSignal?: AbortSignal;
+    ui?: UiAdapter;
+    onToolStart?: (name: string, input: unknown) => void;
+    onToolResult?: (name: string, ok: boolean) => void;
   },
 ): Promise<string> {
   let streamResult: { fullStream: AsyncIterable<any> };
   try {
-    streamResult = await agent.stream({
-      prompt,
-      onStepFinish: options.onStepFinish,
-      // Suppress AI SDK's default console.error dump while spinner is active;
-      // errors are surfaced cleanly via fullStream `error` parts below.
-      onError: () => {},
-    });
+    const streamPayload = Array.isArray(input)
+      ? {
+          messages: input,
+          abortSignal: options.abortSignal,
+          onStepFinish: options.onStepFinish,
+          onError: () => {},
+        }
+      : {
+          prompt: input,
+          abortSignal: options.abortSignal,
+          onStepFinish: options.onStepFinish,
+          onError: () => {},
+        };
+    streamResult = await agent.stream(streamPayload);
   } catch (err) {
     throw decorateLocalToolError(err, options.resolvedConfig);
   }
 
   let accumulated = "";
   let lastFinishReason: string | undefined;
+  const toolStartTimes = new Map<string, { name: string; startedAt: number }>();
+  const splitter = new IncrementalReasoningSplitter({ detectOrphanClosing: true });
+  let stepTextChars = 0;
+  let stepReasoningText = "";
+  let sawToolInCurrentStep = false;
+
+  const handleSplitterEvents = (
+    events: ReturnType<IncrementalReasoningSplitter["pushText"]>,
+  ): void => {
+    for (const ev of events) {
+      if (ev.type === "reclassify-prefix-as-reasoning") {
+        accumulated = "";
+        stepTextChars = 0;
+        stepReasoningText += ev.text;
+        if (options.ui?.onReplaceAssistantWithReasoning) {
+          options.ui.onReplaceAssistantWithReasoning(ev.text);
+        } else if (options.showReasoning) {
+          ctx.writeReasoningChunk(ev.text);
+        }
+      } else if (ev.type === "reasoning-delta") {
+        stepReasoningText += ev.text;
+        if (options.showReasoning) {
+          ctx.writeReasoningChunk(ev.text);
+        }
+      } else if (ev.type === "text-delta") {
+        accumulated += ev.text;
+        stepTextChars += ev.text.length;
+        ctx.writeStreamChunk(ev.text);
+      }
+    }
+  };
 
   try {
     for await (const part of streamResult.fullStream) {
       if (part.type === "error") {
         throw decorateLocalToolError(part.error, options.resolvedConfig);
       }
-      if (part.type === "tool-error") {
+      if (part.type === "abort") {
+        break;
+      }
+      if (part.type === "tool-call") {
+        handleSplitterEvents(splitter.onToolBoundary());
+        sawToolInCurrentStep = true;
+        stepTextChars = 0;
+        stepReasoningText = "";
+        const callId = String(part.toolCallId ?? `${part.toolName ?? "tool"}_${toolStartTimes.size}`);
+        const toolName = String(part.toolName ?? "tool");
+        toolStartTimes.set(callId, { name: toolName, startedAt: Date.now() });
+        options.onToolStart?.(toolName, part.input ?? part.args);
+        options.ui?.onToolStart({
+          id: callId,
+          name: toolName,
+          label: toolName,
+        });
+      } else if (part.type === "tool-result") {
+        const callId = String(part.toolCallId ?? "");
+        const rec = toolStartTimes.get(callId);
+        toolStartTimes.delete(callId);
+        const durationMs = rec ? Math.max(1, Date.now() - rec.startedAt) : 0;
+        const resolvedToolName = String(part.toolName ?? rec?.name ?? "tool");
+        options.onToolResult?.(resolvedToolName, true);
+        options.ui?.onToolEnd({
+          id: callId || resolvedToolName,
+          name: resolvedToolName,
+          ok: true,
+          durationMs,
+        });
+      } else if (part.type === "tool-error") {
+        const callId = String(part.toolCallId ?? "");
+        const rec = toolStartTimes.get(callId);
+        toolStartTimes.delete(callId);
+        const durationMs = rec ? Math.max(1, Date.now() - rec.startedAt) : 0;
         const errMsg =
           part.error instanceof Error ? part.error.message : String(part.error ?? "Invalid tool input");
+        const resolvedToolName = String(part.toolName ?? rec?.name ?? "tool");
+        options.onToolResult?.(resolvedToolName, false);
+        options.ui?.onToolEnd({
+          id: callId || resolvedToolName,
+          name: resolvedToolName,
+          ok: false,
+          durationMs,
+          summary: errMsg,
+        });
         ctx.logStep(
           `  ${chalk.yellow("⚠")} Tool call ${chalk.cyan(String(part.toolName ?? "unknown"))} failed: ${chalk.dim(errMsg)}`,
         );
       } else if (part.type === "finish-step" || part.type === "finish") {
+        handleSplitterEvents(splitter.flush());
         if (typeof part.finishReason === "string") {
           lastFinishReason = part.finishReason;
+        } else if (part.finishReason && typeof part.finishReason === "object" && typeof part.finishReason.unified === "string") {
+          lastFinishReason = part.finishReason.unified;
         }
-      } else if (part.type === "reasoning-delta" && options.showReasoning && part.text) {
-        ctx.writeReasoningChunk(part.text);
+        const usageObj = part.totalUsage ?? part.usage;
+        if (usageObj && typeof usageObj === "object") {
+          ctx.updateTokens({
+            inputTokens: usageObj.inputTokens ?? usageObj.promptTokens,
+            outputTokens: usageObj.outputTokens ?? usageObj.completionTokens,
+          });
+        }
+        if (part.type === "finish-step" && lastFinishReason === "tool-calls") {
+          sawToolInCurrentStep = false;
+          stepTextChars = 0;
+          stepReasoningText = "";
+        }
+      } else if (part.type === "reasoning-delta" && part.text) {
+        handleSplitterEvents(splitter.pushNativeReasoning(part.text));
       } else if (part.type === "text-delta" && part.text) {
-        accumulated += part.text;
-        ctx.writeStreamChunk(part.text);
+        handleSplitterEvents(splitter.pushText(part.text));
+      }
+    }
+
+    handleSplitterEvents(splitter.flush());
+
+    // Fail-safe: never leave final turn blank/trapped inside collapsed thinking
+    if (
+      lastFinishReason !== "tool-calls" &&
+      !sawToolInCurrentStep &&
+      stepTextChars === 0 &&
+      stepReasoningText.trim().length > 0
+    ) {
+      const rec = recoverTrappedResponse(stepReasoningText);
+      if (rec.recoveredText) {
+        accumulated = accumulated ? `${accumulated}\n${rec.recoveredText}` : rec.recoveredText;
+        if (options.ui?.onPromoteReasoningFallback) {
+          options.ui.onPromoteReasoningFallback(rec.recoveredText, rec.reasoning);
+        } else {
+          ctx.writeStreamChunk(rec.recoveredText);
+        }
       }
     }
   } catch (err) {

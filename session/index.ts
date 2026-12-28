@@ -43,6 +43,32 @@ export type {
   RetrievalHintOptions,
 } from "./context-builder";
 export {
+  GoalManager,
+  VALID_GOAL_STATUSES,
+  formatGoalStatusIcon,
+  formatGoalsContextBlock,
+  goalManager,
+  sanitizeChecklistTitle,
+  type ArchivedGoalBatch,
+  type ChecklistSyncItem,
+  type ChecklistSyncStatus,
+  type GoalSnapshot,
+  type GoalSource,
+  type GoalStatus,
+  type GoalsChangedListener,
+  type SessionGoal,
+  type SessionGoalStep,
+} from "./goals";
+export {
+  GoalLifecycleCoordinator,
+  disposeAllGoalSettleTimers,
+  extractGoalSeed,
+  synthesizeInitialChecklist,
+  type ExtractedGoalSeed,
+  type GoalCoordinatorOptions,
+  type TurnOutcomeInput,
+} from "./goal-coordinator";
+export {
   getMemoryDb,
   getMemoryDbPath,
   closeMemoryDb,
@@ -74,3 +100,16 @@ export type { BeginSessionResult } from "./session-manager";
 
 // ── Agent tools ────────────────────────────────────────────────────────────
 export { createSessionTools } from "./session-tools";
+
+// ── Continuous multi-turn session memory ───────────────────────────────────
+export {
+  InteractiveSessionMemory,
+  extractArtifactTrace,
+  formatWorkingSetBlock,
+  loadWorkingSetBlockFromDb,
+  type ArtifactActionType,
+  type ChatTurnMessage,
+  type ConversationTurn,
+  type SessionWorkingState,
+  type WorkingArtifact,
+} from "./conversation-memory";

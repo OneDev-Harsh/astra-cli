@@ -10,9 +10,9 @@ import { createDocumentTools, DOCUMENT_AUTOMATION_INSTRUCTION } from "../agent/d
 import { stepCountIs, ToolLoopAgent } from "ai";
 import { getAgentModel, withAiRetry, getRetryConfig, resolveProviderConfigSafe } from "../../ai";
 import type { Plan, PlanStep } from "./types";
-import { createInteractiveShellApprover, runApprovalFlow } from "../agent/approval";
-import { withSpinner } from "../../tui/spinner";
 import type { SpinnerContext, LanguageModelUsage } from "../../tui/spinner";
+import type { ModeExecutionOptions, UiAdapter } from "../../tui/ui-adapter.ts";
+import { detectCurrentUiModelInfo, getUiAdapter } from "../../tui/ui-manager.ts";
 import {
     BROWSER_AUTOMATION_INSTRUCTION,
     buildCompactContextSummary,
@@ -25,16 +25,21 @@ import {
     streamAgentResponse,
 } from "../stream-helpers.ts";
 import {
+    GoalLifecycleCoordinator,
     beginSession,
     buildRetrievalHint,
+    buildSessionStartupContext,
     endSession,
     markSessionInterrupted,
     recordUserMessage,
     recordAgentMessage,
     flushSessionStore,
+    type ChatTurnMessage,
 } from "../../session";
+import { ProjectContextLoader } from "../../session/project-context";
 import { getConfig } from "../../config/index.ts";
 import { createMemoryTools } from "../agent/memory-tools";
+import { createGoalTools } from "../agent/goal-tools";
 import { createSessionTools } from "../../session/session-tools";
 import { promptToRetryAiCall } from "../../ai/retry-prompt";
 import { logAndContinue } from "../../core/logger";
@@ -47,7 +52,8 @@ const customAstraInstruction =
     "You are Astra, an AI-native development CLI companion tool built to help " +
     "the user navigate, analyze, and build within their workspace codebase. If the user asks " +
     "who you are, what your name is, or what model you are running on, you must always identify " +
-    "yourself exclusively as Astra. Do not mention your underlying model architecture or provider.";
+    "yourself exclusively as Astra. Do not mention your underlying model architecture or provider.\n" +
+    "For coding/file plans, call 'manage_goals' (action='sync', items=[{title, status}]) scaled to scope and update finished items cleanly.";
 
 function stepPrompt(goal: string, step: PlanStep): string {
     const hints = step.hints?.length ? `\nHints:\n${step.hints.map((h) => `- ${h}`).join("\n")}` : "";
@@ -138,28 +144,47 @@ function createStepFinishHandler(ctx: SpinnerContext, state: { lastStepTimestamp
 
 async function streamAgentCall(
     agent: any,
-    prompt: string,
+    input: string | ChatTurnMessage[],
     ctx: SpinnerContext,
-    options: { showReasoning: boolean; resolvedConfig?: ReturnType<typeof resolveProviderConfigSafe> },
+    options: {
+        showReasoning: boolean;
+        resolvedConfig?: ReturnType<typeof resolveProviderConfigSafe>;
+        abortSignal?: AbortSignal;
+        ui?: UiAdapter;
+        onToolStart?: (name: string, input: unknown) => void;
+        onToolResult?: (name: string, ok: boolean) => void;
+    },
 ): Promise<string> {
     const stepTimingState = { lastStepTimestamp: Date.now() };
-    return streamAgentResponse(agent, prompt, ctx, {
+    return streamAgentResponse(agent, input, ctx, {
         showReasoning: options.showReasoning,
         onStepFinish: createStepFinishHandler(ctx, stepTimingState),
         resolvedConfig: options.resolvedConfig,
+        abortSignal: options.abortSignal,
+        ui: options.ui,
+        onToolStart: options.onToolStart,
+        onToolResult: options.onToolResult,
     });
 }
 
-export async function runPlanMode(preCapturedGoal?: string): Promise<void> {
-    console.log(chalk.bold("\n   Plan mode\n"));
+export async function runPlanMode(preCapturedGoal?: string, options?: ModeExecutionOptions): Promise<void> {
+    const ui = options?.ui ?? getUiAdapter();
+    ui.setMode("plan");
+    ui.setModelInfo(detectCurrentUiModelInfo());
+
+    if (ui.mode === "legacy") {
+        console.log(chalk.bold("\n   Plan mode\n"));
+    }
 
     const preloadedModelPromise = getAgentModel();
     preloadedModelPromise.catch(() => {});
 
-    const goal = preCapturedGoal ?? await text({
-        message: "What is your goal?",
-        placeholder: "Describe the feature, refactor, or fix to plan and execute...",
-    });
+    const goal = preCapturedGoal ?? await ui.suspendForExternalPrompt(() =>
+        text({
+            message: "What is your goal?",
+            placeholder: "Describe the feature, refactor, or fix to plan and execute...",
+        }),
+    );
 
     if (isCancel(goal) || !goal.trim()) return;
 
@@ -168,23 +193,46 @@ export async function runPlanMode(preCapturedGoal?: string): Promise<void> {
     } catch (modelErr) {
         const msg = modelErr instanceof Error ? modelErr.message : String(modelErr);
         logAndContinue("plan", modelErr, { phase: "model-init" });
-        console.error(chalk.red(`\n  ✗ ${msg}\n`));
+        if (ui.mode === "enhanced") {
+            ui.onNotice("error", msg);
+        } else {
+            console.error(chalk.red(`\n  ✗ ${msg}\n`));
+        }
         process.exitCode = 1;
         return;
     }
 
     const config = defaultAgentConfig();
     const tracker = new ActionTracker();
+    let activeGoalCoordinator: GoalLifecycleCoordinator | null = null;
     const executor = new ToolExecutor(tracker, config, {
-        approveShellCommand: createInteractiveShellApprover(),
+        approveShellCommand: async (req) => {
+            activeGoalCoordinator?.onApprovalPaused(true);
+            let approved = false;
+            try {
+                const decision = await ui.requestShellApproval(req);
+                approved = decision !== "deny";
+                return decision;
+            } finally {
+                activeGoalCoordinator?.onApprovalPaused(false, !approved);
+            }
+        },
     });
 
     try {
         const approveCreatedFile = async (filePath: string): Promise<string> => {
-            const ok = await runApprovalFlow(tracker, {
-                paths: [filePath],
-                skipBatchPrompt: true,
-            });
+            activeGoalCoordinator?.onApprovalPaused(true);
+            let ok = false;
+            try {
+                ok = await ui.requestDiffApproval({
+                    tracker,
+                    pending: tracker.getPendingMutationsForPath(filePath),
+                    paths: [filePath],
+                    skipBatchPrompt: true,
+                });
+            } finally {
+                activeGoalCoordinator?.onApprovalPaused(false, !ok);
+            }
 
             if (!ok) {
                 executor.discardStagedPath(filePath);
@@ -201,14 +249,25 @@ export async function runPlanMode(preCapturedGoal?: string): Promise<void> {
                 throw new Error(`Failed to apply approved file ${filePath}: ${errors.join("; ")}`);
             }
 
+            if (options?.conversation) {
+                options.conversation.recordArtifact(filePath, "created");
+            }
             return `Created and applied ${filePath} after user approval.`;
         };
 
         const approveMutation = async (filePath: string): Promise<string> => {
-            const ok = await runApprovalFlow(tracker, {
-                paths: [filePath],
-                skipBatchPrompt: true,
-            });
+            activeGoalCoordinator?.onApprovalPaused(true);
+            let ok = false;
+            try {
+                ok = await ui.requestDiffApproval({
+                    tracker,
+                    pending: tracker.getPendingMutationsForPath(filePath),
+                    paths: [filePath],
+                    skipBatchPrompt: true,
+                });
+            } finally {
+                activeGoalCoordinator?.onApprovalPaused(false, !ok);
+            }
 
             if (!ok) {
                 executor.discardStagedPath(filePath);
@@ -225,6 +284,9 @@ export async function runPlanMode(preCapturedGoal?: string): Promise<void> {
                 throw new Error(`Failed to apply approved changes to ${filePath}: ${errors.join("; ")}`);
             }
 
+            if (options?.conversation) {
+                options.conversation.recordArtifact(filePath, "modified");
+            }
             return `Changes to ${filePath} applied successfully.`;
         };
 
@@ -249,47 +311,139 @@ export async function runPlanMode(preCapturedGoal?: string): Promise<void> {
             return `Successfully installed component '${componentName}' into '${installationPath}'.`;
         };
 
-        const { entry: sessionEntry, contextSummary } = beginSession({
-            workspacePath: config.codebasePath,
-            mode: "plan",
-            goal: goal.trim(),
+        const conversation = options?.conversation;
+        let sessionId: string;
+        let contextSummary: string | null = null;
+        if (conversation) {
+            conversation.setMode("plan");
+            sessionId = conversation.getSessionId();
+            const localMemory = ProjectContextLoader.findAndReadContext(config.codebasePath);
+            const projectContext = localMemory ? ProjectContextLoader.injectContextBlock(localMemory) : null;
+            const assembled = buildSessionStartupContext({
+                sessionId,
+                workspacePath: config.codebasePath,
+                projectContext,
+                workingSetBlock: conversation.buildWorkingSetBlock(),
+            });
+            contextSummary = assembled || null;
+        } else {
+            const began = beginSession({
+                workspacePath: config.codebasePath,
+                mode: "plan",
+                goal: goal.trim(),
+                resumeSessionId: options?.resumeSessionId,
+            });
+            sessionId = began.entry.id;
+            contextSummary = began.contextSummary;
+            recordUserMessage(sessionId, goal.trim());
+        }
+
+        ui.setSessionId(sessionId);
+        ui.onUserMessage(goal.trim());
+
+        const goalCoordinator = new GoalLifecycleCoordinator(sessionId, config.codebasePath, {
+            settleMs: options?.goalSettleMs,
+            getRecentFiles: () => conversation?.getWorkingState().recentArtifacts.map((a) => a.path) ?? [],
+            onChange: (snap) => ui.onGoalsUpdated(snap),
         });
-        recordUserMessage(sessionEntry.id, goal.trim());
+        activeGoalCoordinator = goalCoordinator;
+        ui.onGoalsUpdated(goalCoordinator.onTurnStart(goal.trim(), "plan"));
+
+        const finalizePlanSession = async (
+            summaryText: string,
+            statusOnStandalone: "completed" | "interrupted",
+            outcome?: { ok: boolean; aborted?: boolean; errorNote?: string },
+        ): Promise<void> => {
+            ui.onGoalsUpdated(
+                goalCoordinator.onTurnComplete({
+                    ok: outcome?.ok ?? statusOnStandalone === "completed",
+                    aborted: outcome?.aborted,
+                    errorNote: outcome?.errorNote,
+                    hasAssistantOutput: Boolean(summaryText.trim()),
+                }),
+            );
+            if (conversation) {
+                await conversation.recordTurn({
+                    userPrompt: goal.trim(),
+                    assistantResponse: summaryText,
+                    mode: "plan",
+                    actions: tracker.getActions(),
+                });
+                return;
+            }
+            if (statusOnStandalone === "interrupted") {
+                markSessionInterrupted(sessionId);
+            }
+            await endSession(sessionId, tracker, summaryText);
+        };
+
+        const plannerPromptContext = conversation
+            ? `${conversation.buildWorkingSetBlock()}\n${goal.trim()}`.trim()
+            : goal.trim();
 
         let plan: Plan;
         while (true) {
             try {
-                plan = await generatePlan(goal.trim());
+                plan = await (ui.mode === "enhanced"
+                    ? ui.runSpinnerTask({ message: "Generating execution plan...", hideTime: true }, () =>
+                          generatePlan(plannerPromptContext),
+                      )
+                    : generatePlan(plannerPromptContext));
                 break;
             } catch (error) {
+                if (options?.abortSignal?.aborted) {
+                    await finalizePlanSession("Interrupted while planning.", "interrupted", {
+                        ok: false,
+                        aborted: true,
+                    });
+                    executor.discardChanges();
+                    ui.onAssistantDone({ finishReason: "abort" });
+                    return;
+                }
                 logAndContinue("plan", error, { phase: "generate-plan", goal: goal.trim() });
-                const retry = await promptToRetryAiCall(
-                    "Plan generation hit a provider error.",
-                    error,
+                const retry = await ui.suspendForExternalPrompt(() =>
+                    promptToRetryAiCall(
+                        "Plan generation hit a provider error.",
+                        error,
+                    ),
                 );
                 if (retry) continue;
-                markSessionInterrupted(sessionEntry.id);
-                await endSession(sessionEntry.id, tracker, "Stopped while generating a plan.");
+                await finalizePlanSession("Stopped while generating a plan.", "interrupted", {
+                    ok: false,
+                    errorNote: error instanceof Error ? error.message : String(error),
+                });
                 executor.discardChanges();
+                ui.onAssistantDone({ finishReason: "error" });
                 return;
             }
         }
 
-        printPlan(plan);
+        let selected: PlanStep[];
+        if (ui.mode === "enhanced") {
+            ui.onNotice("info", `Plan: ${plan.goal} (${plan.steps.length} steps)`);
+            selected = await ui.suspendForExternalPrompt(async () => {
+                printPlan(plan);
+                return selectSteps(plan);
+            });
+        } else {
+            printPlan(plan);
+            selected = await selectSteps(plan);
+        }
 
-        const selected = await selectSteps(plan);
         if (selected.length === 0) {
-            await endSession(sessionEntry.id, tracker, "Plan generated; no steps selected.");
+            await finalizePlanSession("Plan generated; no steps selected.", "completed");
             return;
         }
 
-        const proceed = await confirm({
-            message: `Execute ${selected.length} step(s)`,
-            initialValue: true,
-        });
+        const proceed = await ui.suspendForExternalPrompt(() =>
+            confirm({
+                message: `Execute ${selected.length} step(s)`,
+                initialValue: true,
+            }),
+        );
 
         if (isCancel(proceed) || !proceed) {
-            await endSession(sessionEntry.id, tracker, "Plan execution cancelled before starting.");
+            await finalizePlanSession("Plan execution cancelled before starting.", "completed");
             return;
         }
 
@@ -331,7 +485,11 @@ export async function runPlanMode(preCapturedGoal?: string): Promise<void> {
                   })
                 : {}),
             ...createWebTools(tracker),
-            ...createMemoryTools(config.codebasePath, { sessionId: sessionEntry.id, config: appCfg }),
+            ...createMemoryTools(config.codebasePath, { sessionId, config: appCfg }),
+            ...createGoalTools(sessionId, config.codebasePath, {
+                coordinator: goalCoordinator,
+                onNotify: (snap) => ui.onGoalsUpdated(snap),
+            }),
             ...createSessionTools(config.codebasePath),
             ...dynamicMcpTools,
             ...(includeBrowserTools ? createNativeBrowserTools() : {}),
@@ -342,10 +500,14 @@ export async function runPlanMode(preCapturedGoal?: string): Promise<void> {
             documentFormats: requestedDocFormats,
             dynamicMcpNames: Object.keys(dynamicMcpTools),
         });
+        const promptContext = conversation
+            ? conversation.buildPromptContext(goal.trim(), { contextWindow: resolvedConfig?.contextWindow })
+            : null;
         const scopedContext = buildCompactContextSummary(contextSummary, resolvedConfig);
 
         const instructions = [
             scopedContext ?? "",
+            promptContext?.compactedSummary ?? "",
             `Workspace root: ${config.codebasePath}`,
             "All mutations are staged until approval.",
             includeBrowserTools ? BROWSER_AUTOMATION_INSTRUCTION : "",
@@ -360,16 +522,34 @@ export async function runPlanMode(preCapturedGoal?: string): Promise<void> {
             .filter(Boolean)
             .join("\n");
 
-        const model = await getAgentModel(sessionEntry.id);
+        const model = await getAgentModel(sessionId);
         const retryConfig = getRetryConfig();
         let lastResponse = "";
 
         if (profileNotice) {
-            console.log(profileNotice);
+            if (ui.mode === "enhanced") {
+                ui.onNotice("info", profileNotice.trim());
+            } else {
+                console.log(profileNotice);
+            }
         }
 
         for (const step of selected) {
-            console.log(chalk.bold(`\nStep: ${step.title}\n`));
+            if (options?.abortSignal?.aborted) {
+                await finalizePlanSession(`Interrupted before step: ${step.title}`, "interrupted", {
+                    ok: false,
+                    aborted: true,
+                });
+                executor.discardChanges();
+                ui.onAssistantDone({ finishReason: "abort" });
+                return;
+            }
+
+            if (ui.mode === "enhanced") {
+                ui.onNotice("info", `Step: ${step.title}`);
+            } else {
+                console.log(chalk.bold(`\nStep: ${step.title}\n`));
+            }
 
             const agent = new ToolLoopAgent({
                 model,
@@ -379,16 +559,28 @@ export async function runPlanMode(preCapturedGoal?: string): Promise<void> {
                 experimental_repairToolCall: createToolCallRepairHandler(),
             });
 
+            const stepInput: string | ChatTurnMessage[] = conversation
+                ? [...(promptContext?.messages.slice(0, -1) ?? []), { role: "user", content: stepPrompt(plan.goal, step) }]
+                : stepPrompt(plan.goal, step);
+
             try {
                 const r = await withAiRetry(
                     () =>
-                        withSpinner(
+                        ui.runSpinnerTask(
                             {
                                 message: `Executing: ${step.title}`,
                                 doneMessage: "done",
                                 failMessage: "failed",
                             },
-                            (ctx) => streamAgentCall(agent, stepPrompt(plan.goal, step), ctx, { showReasoning, resolvedConfig }),
+                            (ctx) =>
+                                streamAgentCall(agent, stepInput, ctx, {
+                                    showReasoning,
+                                    resolvedConfig,
+                                    abortSignal: options?.abortSignal,
+                                    ui,
+                                    onToolStart: (name, args) => goalCoordinator.onToolStart(name, args),
+                                    onToolResult: (name, ok) => goalCoordinator.onToolResult(name, ok),
+                                }),
                         ),
                     `Step "${step.title}" hit a provider error.`,
                     {
@@ -408,61 +600,115 @@ export async function runPlanMode(preCapturedGoal?: string): Promise<void> {
 
                 if (r.trim()) {
                     lastResponse = r.trim();
-                    recordAgentMessage(sessionEntry.id, lastResponse);
+                    if (!conversation) recordAgentMessage(sessionId, lastResponse);
                 }
             } catch (error) {
+                if (options?.abortSignal?.aborted) {
+                    await finalizePlanSession(`Interrupted during step: ${step.title}`, "interrupted", {
+                        ok: false,
+                        aborted: true,
+                    });
+                    executor.discardChanges();
+                    ui.onAssistantDone({ finishReason: "abort" });
+                    return;
+                }
+
                 logAndContinue("plan", error, {
                     phase: "execute-step",
                     stepTitle: step.title,
-                    sessionId: sessionEntry.id,
+                    sessionId,
                 });
-                const retry = await promptToRetryAiCall(
-                    `Step "${step.title}" hit a provider error.`,
-                    error,
+                const retry = await ui.suspendForExternalPrompt(() =>
+                    promptToRetryAiCall(
+                        `Step "${step.title}" hit a provider error.`,
+                        error,
+                    ),
                 );
                 if (retry) {
                     try {
-                        const r = await withSpinner(
+                        const r = await ui.runSpinnerTask(
                             {
                                 message: `Executing: ${step.title}`,
                                 doneMessage: "done",
                                 failMessage: "failed",
                             },
-                            (ctx) => streamAgentCall(agent, stepPrompt(plan.goal, step), ctx, { showReasoning, resolvedConfig }),
+                            (ctx) =>
+                                streamAgentCall(agent, stepInput, ctx, {
+                                    showReasoning,
+                                    resolvedConfig,
+                                    abortSignal: options?.abortSignal,
+                                    ui,
+                                    onToolStart: (name, args) => goalCoordinator.onToolStart(name, args),
+                                    onToolResult: (name, ok) => goalCoordinator.onToolResult(name, ok),
+                                }),
                         );
                         if (r.trim()) {
                             lastResponse = r.trim();
-                            recordAgentMessage(sessionEntry.id, lastResponse);
+                            if (!conversation) recordAgentMessage(sessionId, lastResponse);
                         }
                         continue;
                     } catch (finalErr) {
                         logAndContinue("plan", finalErr, {
                             phase: "manual-retry-step",
                             stepTitle: step.title,
-                            sessionId: sessionEntry.id,
+                            sessionId,
                         });
                     }
                 }
-                markSessionInterrupted(sessionEntry.id);
-                await endSession(sessionEntry.id, tracker, `Stopped during step: ${step.title}`);
+                await finalizePlanSession(`Stopped during step: ${step.title}`, "interrupted", {
+                    ok: false,
+                    errorNote: error instanceof Error ? error.message : String(error),
+                });
                 executor.discardChanges();
+                ui.onAssistantDone({ finishReason: "error" });
                 return;
             }
         }
 
-        const ok = await runApprovalFlow(tracker);
+        if (options?.abortSignal?.aborted) {
+            await finalizePlanSession(lastResponse || "Interrupted by user.", "interrupted", {
+                ok: false,
+                aborted: true,
+            });
+            executor.discardChanges();
+            ui.onAssistantDone({ finishReason: "abort" });
+            return;
+        }
 
-        if (!ok) {
-            await endSession(
-                sessionEntry.id,
-                tracker,
-                lastResponse || "Plan execution cancelled",
+        ui.onAssistantDone();
+
+        const pendingMutations = tracker.getPendingMutations();
+        if (ui.mode === "enhanced" && pendingMutations.length === 0) {
+            await finalizePlanSession(
+                lastResponse || `Plan executed with ${selected.length} step(s).`,
+                "completed",
             );
             executor.discardChanges();
             return;
         }
 
-        await withSpinner(
+        goalCoordinator.onApprovalPaused(true);
+        let ok = false;
+        try {
+            ok = await ui.requestDiffApproval({
+                tracker,
+                pending: pendingMutations,
+            });
+        } finally {
+            goalCoordinator.onApprovalPaused(false, !ok && pendingMutations.length > 0);
+        }
+
+        if (!ok) {
+            await finalizePlanSession(
+                lastResponse || "Plan execution cancelled",
+                "completed",
+                pendingMutations.length > 0 ? { ok: false, errorNote: "Staged changes rejected" } : undefined,
+            );
+            executor.discardChanges();
+            return;
+        }
+
+        await ui.runSpinnerTask(
             {
                 message: "Applying approved changes...",
                 doneMessage: "all changes applied",
@@ -473,22 +719,27 @@ export async function runPlanMode(preCapturedGoal?: string): Promise<void> {
                 if (errors.length) {
                     logAndContinue("plan", new Error("Some apply operations failed"), {
                         phase: "apply-changes",
-                        sessionId: sessionEntry.id,
+                        sessionId,
                         errorCount: errors.length,
                         errors,
                     });
-                    console.log(chalk.red("\nSome operations reported errors:\n"));
-                    for (const e of errors) console.log(chalk.red(`  - ${e}`));
+                    if (ui.mode === "enhanced") {
+                        for (const e of errors) ui.onNotice("error", e);
+                    } else {
+                        console.log(chalk.red("\nSome operations reported errors:\n"));
+                        for (const e of errors) console.log(chalk.red(`  - ${e}`));
+                    }
+                } else if (ui.mode === "enhanced") {
+                    ui.onNotice("success", "Applied approved changes.");
                 } else {
                     console.log(chalk.green("\nApplied.\n"));
                 }
             },
         );
 
-        await endSession(
-            sessionEntry.id,
-            tracker,
+        await finalizePlanSession(
             lastResponse || `Plan executed with ${selected.length} step(s).`,
+            "completed",
         );
         executor.discardChanges();
     } finally {

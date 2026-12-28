@@ -13,12 +13,14 @@ import { getAgentModel } from "../../ai";
 import { MultiAgentOrchestrator } from "./multi-agent-orchestrator";
 import { WorkflowBuilder, WorkflowTemplates } from "./workflow-builder";
 import type { MultiAgentWorkflow } from "./types";
-import { createInteractiveShellApprover, groupPending } from "../agent/approval";
+import { groupPending } from "../agent/approval";
 import { renderTerminalMarkdown } from "../../tui/terminal-md";
 import { withSpinner } from "../../tui/spinner";
+import type { ModeExecutionOptions, UiAdapter } from "../../tui/ui-adapter.ts";
+import { detectCurrentUiModelInfo, getUiAdapter } from "../../tui/ui-manager.ts";
 import type { ActionTracker } from "../agent/action-tracker";
 import { logAndContinue } from "../../core/logger";
-import { beginSession, endMultiSession, flushSessionStore } from "../../session";
+import { GoalLifecycleCoordinator, beginSession, endMultiSession, flushSessionStore } from "../../session";
 import { McpProxyManager } from "../mcp/manager";
 
 const TEMPLATE_CATALOG = [
@@ -32,54 +34,108 @@ const TEMPLATE_CATALOG = [
 
 // ─── Main Entry Point ──────────────────────────────────────────────────────
 
-export async function runMultiAgentMode(preCapturedGoal?: string): Promise<void> {
-  console.log(chalk.bold("\n👥 Multi-Agent Orchestration\n"));
+export async function runMultiAgentMode(
+  preCapturedGoal?: string,
+  options?: ModeExecutionOptions,
+): Promise<void> {
+  const ui = options?.ui ?? getUiAdapter();
+  ui.setMode("multi");
+  ui.setModelInfo(detectCurrentUiModelInfo());
 
-  const finalGoal = preCapturedGoal?.trim() ?? await text({
-    message: "What complex operations workflow would you like to run?",
-    placeholder: "e.g., 'Audit auth code security and patch the leaks'...",
-  });
+  if (ui.mode === "legacy") {
+    console.log(chalk.bold("\n👥 Multi-Agent Orchestration\n"));
+  }
+
+  const finalGoal =
+    preCapturedGoal?.trim() ??
+    (await ui.suspendForExternalPrompt(() =>
+      text({
+        message: "What complex operations workflow would you like to run?",
+        placeholder: "e.g., 'Audit auth code security and patch the leaks'...",
+      }),
+    ));
 
   if (!finalGoal || isCancel(finalGoal) || !finalGoal.trim()) return;
+  ui.onUserMessage(finalGoal.trim());
 
   let workflow: MultiAgentWorkflow | null = null;
-  const decisionSpinner = spinner();
-  decisionSpinner.start("AI analyzing requirements and building optimal agent team topology...");
+  const decisionSpinner = ui.mode === "legacy" ? spinner() : null;
+  decisionSpinner?.start("AI analyzing requirements and building optimal agent team topology...");
 
   try {
-    const analysisResponse = await generateText({
-      model: await getAgentModel(),
-      stopWhen: stepCountIs(1),
-      prompt: [
-        "You are an expert system architecture manager designing multi-agent software pipelines.",
-        "Analyze the following user task goal, and decide the absolute best workflow setup.",
-        "",
-        `User Task Goal: "${finalGoal}"`,
-        "",
-        "Available Catalog Templates:",
-        "- 'code_review': For reading existing code changes, analyzing style/vulnerabilities, and summarizing changes.",
-        "- 'feature_dev': Core workflows needing planning, engineering implementation, and QA reviews.",
-        "- 'bug_fix': Repair loops starting with debugging/diagnostics, code patch modifications, and testing cycles.",
-        "- 'research': Broad reading, framework discoveries, or documentation analysis without writing active patches.",
-        "- 'security_audit': Scanners running sweeps across directories feeding synthesis workflows.",
-        "- 'fullstack': Complex tasks requiring layered architectures (Database models, APIs, and UI controls) executing in parallel blocks.",
-        "",
-        "Your task is to respond with a clean, unformatted JSON object containing instructions on how to structure the agent swarm.",
-        "Format your response as a valid raw JSON matching EXACTLY one of these two configurations. Do not use markdown blocks.",
-        "",
-        "Option A: If a catalog template fits perfectly:",
-        '{"decisionType": "template", "templateId": "feature_dev" | "bug_fix" | "code_review" | "research" | "security_audit" | "fullstack"}',
-        "",
-        "Option B: If the task is unique and requires a customized specialized agent group configuration:",
-        '{',
-        '  "decisionType": "custom",',
-        '  "strategy": "sequential" | "parallel" | "hierarchical" | "collaborative",',
-        '  "agents": [',
-        '    { "name": "string", "role": "researcher"|"implementer"|"reviewer"|"coordinator", "description": "precise operational prompt instruction directive context for this agent" }',
-        '  ]',
-        '}'
-      ].join("\n"),
-    });
+    const analysisResponse = await (ui.mode === "enhanced"
+      ? ui.runSpinnerTask(
+          { message: "Analyzing workflow topology...", hideTime: true },
+          async () =>
+            generateText({
+              model: await getAgentModel(),
+              stopWhen: stepCountIs(1),
+              abortSignal: options?.abortSignal,
+              prompt: [
+                "You are an expert system architecture manager designing multi-agent software pipelines.",
+                "Analyze the following user task goal, and decide the absolute best workflow setup.",
+                "",
+                `User Task Goal: "${finalGoal}"`,
+                "",
+                "Available Catalog Templates:",
+                "- 'code_review': For reading existing code changes, analyzing style/vulnerabilities, and summarizing changes.",
+                "- 'feature_dev': Core workflows needing planning, engineering implementation, and QA reviews.",
+                "- 'bug_fix': Repair loops starting with debugging/diagnostics, code patch modifications, and testing cycles.",
+                "- 'research': Broad reading, framework discoveries, or documentation analysis without writing active patches.",
+                "- 'security_audit': Scanners running sweeps across directories feeding synthesis workflows.",
+                "- 'fullstack': Complex tasks requiring layered architectures (Database models, APIs, and UI controls) executing in parallel blocks.",
+                "",
+                "Your task is to respond with a clean, unformatted JSON object containing instructions on how to structure the agent swarm.",
+                "Format your response as a valid raw JSON matching EXACTLY one of these two configurations. Do not use markdown blocks.",
+                "",
+                "Option A: If a catalog template fits perfectly:",
+                '{"decisionType": "template", "templateId": "feature_dev" | "bug_fix" | "code_review" | "research" | "security_audit" | "fullstack"}',
+                "",
+                "Option B: If the task is unique and requires a customized specialized agent group configuration:",
+                "{",
+                '  "decisionType": "custom",',
+                '  "strategy": "sequential" | "parallel" | "hierarchical" | "collaborative",',
+                '  "agents": [',
+                '    { "name": "string", "role": "researcher"|"implementer"|"reviewer"|"coordinator", "description": "precise operational prompt instruction directive context for this agent" }',
+                "  ]",
+                "}",
+              ].join("\n"),
+            }),
+        )
+      : generateText({
+          model: await getAgentModel(),
+          stopWhen: stepCountIs(1),
+          abortSignal: options?.abortSignal,
+          prompt: [
+            "You are an expert system architecture manager designing multi-agent software pipelines.",
+            "Analyze the following user task goal, and decide the absolute best workflow setup.",
+            "",
+            `User Task Goal: "${finalGoal}"`,
+            "",
+            "Available Catalog Templates:",
+            "- 'code_review': For reading existing code changes, analyzing style/vulnerabilities, and summarizing changes.",
+            "- 'feature_dev': Core workflows needing planning, engineering implementation, and QA reviews.",
+            "- 'bug_fix': Repair loops starting with debugging/diagnostics, code patch modifications, and testing cycles.",
+            "- 'research': Broad reading, framework discoveries, or documentation analysis without writing active patches.",
+            "- 'security_audit': Scanners running sweeps across directories feeding synthesis workflows.",
+            "- 'fullstack': Complex tasks requiring layered architectures (Database models, APIs, and UI controls) executing in parallel blocks.",
+            "",
+            "Your task is to respond with a clean, unformatted JSON object containing instructions on how to structure the agent swarm.",
+            "Format your response as a valid raw JSON matching EXACTLY one of these two configurations. Do not use markdown blocks.",
+            "",
+            "Option A: If a catalog template fits perfectly:",
+            '{"decisionType": "template", "templateId": "feature_dev" | "bug_fix" | "code_review" | "research" | "security_audit" | "fullstack"}',
+            "",
+            "Option B: If the task is unique and requires a customized specialized agent group configuration:",
+            "{",
+            '  "decisionType": "custom",',
+            '  "strategy": "sequential" | "parallel" | "hierarchical" | "collaborative",',
+            '  "agents": [',
+            '    { "name": "string", "role": "researcher"|"implementer"|"reviewer"|"coordinator", "description": "precise operational prompt instruction directive context for this agent" }',
+            "  ]",
+            "}",
+          ].join("\n"),
+        }));
 
     let cleanJsonText = analysisResponse.text.trim();
     if (cleanJsonText.startsWith("```")) {
@@ -92,7 +148,7 @@ export async function runMultiAgentMode(preCapturedGoal?: string): Promise<void>
     if (config.decisionType === "template" && config.templateId) {
       const match = TEMPLATE_CATALOG.find(t => t.id === config.templateId);
       if (match) {
-        decisionSpinner.stop(`✨ AI designated standard pipeline template: [${match.name}]`);
+        decisionSpinner?.stop(`✨ AI designated standard pipeline template: [${match.name}]`);
         workflow = match.template(`wf_ai_${config.templateId}_${timestamp}`, finalGoal);
       }
     }
@@ -102,7 +158,7 @@ export async function runMultiAgentMode(preCapturedGoal?: string): Promise<void>
       const strategy = ["sequential", "parallel", "hierarchical", "collaborative"].includes(strategyRaw)
         ? strategyRaw
         : "sequential";
-      decisionSpinner.stop(`🛠️ AI created bespoke customized workspace swarm [Strategy: ${strategy.toUpperCase()}]`);
+      decisionSpinner?.stop(`🛠️ AI created bespoke customized workspace swarm [Strategy: ${strategy.toUpperCase()}]`);
       const builder = new WorkflowBuilder(`wf_custom_ai_${timestamp}`, finalGoal);
 
       for (const [idx, a] of config.agents.entries()) {
@@ -125,7 +181,7 @@ export async function runMultiAgentMode(preCapturedGoal?: string): Promise<void>
     }
   } catch (err) {
     logAndContinue("multi-agent", err, { phase: "workflow-analysis", goal: finalGoal });
-    decisionSpinner.stop("⚠️ Model parsing bottleneck; falling back to dynamic Feature Development group");
+    decisionSpinner?.stop("⚠️ Model parsing bottleneck; falling back to dynamic Feature Development group");
   }
 
   if (!workflow) {
@@ -139,36 +195,77 @@ export async function runMultiAgentMode(preCapturedGoal?: string): Promise<void>
       phase: "validation",
       errors: validation.errors,
     });
-    console.log(chalk.red("\n❌ Generated Workflow validation failed:\n"));
-    for (const error of validation.errors) console.log(chalk.red(`  • ${error}`));
+    if (ui.mode === "enhanced") {
+      for (const error of validation.errors) ui.onNotice("error", error);
+    } else {
+      console.log(chalk.red("\n❌ Generated Workflow validation failed:\n"));
+      for (const error of validation.errors) console.log(chalk.red(`  • ${error}`));
+    }
     return;
   }
 
-  displayWorkflowSummary(workflow);
+  displayWorkflowSummary(workflow, ui);
 
-  const shouldContinue = await confirm({
-    message: "Execute this smart-built agent workflow?",
-    initialValue: true,
-  });
-  if (isCancel(shouldContinue) || !shouldContinue) {
-    console.log(chalk.dim("\nWorkflow cancelled.\n"));
-    return;
+  if (ui.mode === "legacy") {
+    const shouldContinue = await confirm({
+      message: "Execute this smart-built agent workflow?",
+      initialValue: true,
+    });
+    if (isCancel(shouldContinue) || !shouldContinue) {
+      console.log(chalk.dim("\nWorkflow cancelled.\n"));
+      return;
+    }
   }
+
+  const conversation = options?.conversation;
+  const workingSetText = conversation?.buildWorkingSetBlock() ?? "";
+  const contextualGoal = workingSetText ? `${workingSetText}\n\nGoal: ${finalGoal.trim()}` : finalGoal.trim();
 
   // 5. Standard Core Operational Orchestrator Lifecycle Loop Execution
-  const { entry: sessionEntry } = beginSession({
-    workspacePath: process.cwd(),
-    mode: "multi",
-    goal: finalGoal,
+  let sessionId: string;
+  if (conversation) {
+    conversation.setMode("multi");
+    sessionId = conversation.getSessionId();
+    workflow.goal = contextualGoal;
+    for (const agentDef of workflow.agents) {
+      agentDef.systemPrompt = agentDef.systemPrompt
+        ? `${workingSetText}\n${agentDef.systemPrompt}`.trim()
+        : workingSetText || undefined;
+    }
+  } else {
+    const { entry: sessionEntry } = beginSession({
+      workspacePath: process.cwd(),
+      mode: "multi",
+      goal: finalGoal,
+      resumeSessionId: options?.resumeSessionId,
+    });
+    sessionId = sessionEntry.id;
+  }
+  ui.setSessionId(sessionId);
+  const goalCoordinator = new GoalLifecycleCoordinator(sessionId, process.cwd(), {
+    settleMs: options?.goalSettleMs,
+    getRecentFiles: () => conversation?.getWorkingState().recentArtifacts.map((a) => a.path) ?? [],
+    onChange: (snap) => ui.onGoalsUpdated(snap),
   });
+  ui.onGoalsUpdated(goalCoordinator.onTurnStart(finalGoal.trim(), "multi"));
 
   const orchestrator = new MultiAgentOrchestrator(workflow, {
     quiet: true,
-    approveShellCommand: createInteractiveShellApprover(),
+    approveShellCommand: async (req) => {
+      goalCoordinator.onApprovalPaused(true);
+      let approved = false;
+      try {
+        const decision = await ui.requestShellApproval(req);
+        approved = decision !== "deny";
+        return decision;
+      } finally {
+        goalCoordinator.onApprovalPaused(false, !approved);
+      }
+    },
   });
 
   try {
-    await withSpinner(
+    await ui.runSpinnerTask(
       {
         message: "Orchestrating system agents pipeline execution...",
         doneMessage: "workflow steps completed successfully",
@@ -177,19 +274,32 @@ export async function runMultiAgentMode(preCapturedGoal?: string): Promise<void>
       async (ctx) => {
         const unsubscribe = orchestrator.onEvent((event: any) => {
           if (event.type === "agent:start") {
-            ctx.updateMessage(`Agent [${chalk.magenta(event.agentId || event.payload?.agentId)}] active...`);
+            ctx.updateMessage(`Agent [${event.agentId || event.payload?.agentId}] active...`);
           } else if (event.type === "agent:stream_start") {
-            ctx.updateMessage(`Agent [${chalk.magenta(event.agentId)}] synthesizing...`);
+            ctx.updateMessage(`Agent [${event.agentId}] synthesizing...`);
           } else if (event.type === "agent:chunk") {
             ctx.incrementOutputChunk();
           } else if (event.type === "tool_executed" && event.payload?.logLine) {
             ctx.logStep(event.payload.logLine);
+            const tName = typeof event.payload?.toolName === "string" ? event.payload.toolName : "";
+            if (tName) {
+              goalCoordinator.onToolStart(tName, event.payload?.args);
+              goalCoordinator.onToolEnd(tName, event.payload?.ok !== false);
+            }
           } else if (event.type === "usage_updated" && event.payload?.usage) {
             ctx.updateTokens(event.payload.usage);
           } else if (event.type === "agent:complete") {
-            ctx.logStep(`  ${chalk.green("✔")} [${chalk.magenta(event.agentId)}] task resolved successfully.`);
+            ctx.logStep(
+              ui.mode === "enhanced"
+                ? `[ok] [${event.agentId}] task resolved successfully.`
+                : `  ${chalk.green("✔")} [${chalk.magenta(event.agentId)}] task resolved successfully.`,
+            );
           } else if (event.type === "agent:failed" || event.type === "agent:timeout") {
-            ctx.logStep(`  ${chalk.red("✘")} [${chalk.magenta(event.agentId)}] step faulted.`);
+            ctx.logStep(
+              ui.mode === "enhanced"
+                ? `[!] [${event.agentId}] step faulted.`
+                : `  ${chalk.red("✘")} [${chalk.magenta(event.agentId)}] step faulted.`,
+            );
             logAndContinue("multi-agent", new Error(`Agent ${event.agentId} failed`), {
               phase: "agent-execution",
               agentId: event.agentId,
@@ -206,16 +316,39 @@ export async function runMultiAgentMode(preCapturedGoal?: string): Promise<void>
     );
 
     // 6. Print Summary Metric Sheets & Route Approval
-    displayExecutionResults(orchestrator);
-    await runMultiAgentApprovalFlow(orchestrator);
+    displayExecutionResults(orchestrator, ui);
+    await runMultiAgentApprovalFlow(orchestrator, ui, goalCoordinator);
+    ui.onAssistantDone();
+
+    const summary = orchestrator.getSummary();
+    ui.onGoalsUpdated(
+      goalCoordinator.onTurnComplete({
+        ok: summary.status === "completed" && !options?.abortSignal?.aborted,
+        aborted: Boolean(options?.abortSignal?.aborted),
+        hasAssistantOutput: true,
+      }),
+    );
 
     const sessionPayload = new Map<string, { tracker: ActionTracker; response: string }>();
     const timeline = orchestrator.getTimeline();
+    const combinedOutputs: string[] = [];
+    const combinedActions: import("../agent/types.ts").ActionLog[] = [];
     for (const [agentId, tracker] of orchestrator.getAllTrackers()) {
       const output = timeline.find((r) => r.agentId === agentId)?.output ?? "";
       sessionPayload.set(agentId, { tracker, response: output });
+      if (output) combinedOutputs.push(`[${agentId}] ${output}`);
+      combinedActions.push(...tracker.getActions());
     }
-    await endMultiSession(sessionEntry.id, sessionPayload);
+    if (conversation) {
+      await conversation.recordTurn({
+        userPrompt: finalGoal.trim(),
+        assistantResponse: combinedOutputs.join("\n\n") || "Multi-agent workflow completed.",
+        mode: "multi",
+        actions: combinedActions,
+      });
+    } else {
+      await endMultiSession(sessionId, sessionPayload);
+    }
   } finally {
     await McpProxyManager.getInstance().shutdown();
     flushSessionStore();
@@ -250,7 +383,14 @@ async function buildAdvancedDAGWorkflow(): Promise<MultiAgentWorkflow | null> {
 
 // ─── Display & Approval ────────────────────────────────────────────────────
 
-function displayWorkflowSummary(workflow: MultiAgentWorkflow): void {
+function displayWorkflowSummary(workflow: MultiAgentWorkflow, ui?: UiAdapter): void {
+  if (ui?.mode === "enhanced") {
+    ui.onNotice(
+      "info",
+      `Workflow (${workflow.strategy.type}, ${workflow.agents.length} agents): ${workflow.agents.map((a) => `${a.name}[${a.role}]`).join(", ")}`,
+    );
+    return;
+  }
   console.log(chalk.bold("\n📋 Smart Workflow Configuration\n"));
   console.log(`Goal: ${workflow.goal}`);
   console.log(`Strategy: ${chalk.cyan(workflow.strategy.type)}`);
@@ -268,7 +408,11 @@ function displayWorkflowSummary(workflow: MultiAgentWorkflow): void {
   console.log();
 }
 
-async function runMultiAgentApprovalFlow(orchestrator: MultiAgentOrchestrator): Promise<void> {
+async function runMultiAgentApprovalFlow(
+  orchestrator: MultiAgentOrchestrator,
+  ui: UiAdapter,
+  goalCoordinator?: GoalLifecycleCoordinator,
+): Promise<void> {
   const trackers = orchestrator.getAllTrackers();
   const executors = orchestrator.getAllExecutors();
 
@@ -278,7 +422,52 @@ async function runMultiAgentApprovalFlow(orchestrator: MultiAgentOrchestrator): 
   }
 
   if (totalPending === 0) {
-    console.log(chalk.dim("\nNo staged changes to review.\n"));
+    if (ui.mode === "legacy") {
+      console.log(chalk.dim("\nNo staged changes to review.\n"));
+    }
+    return;
+  }
+
+  if (ui.mode === "enhanced") {
+    let approvedAnyAgent = false;
+    goalCoordinator?.onApprovalPaused(true);
+    try {
+      for (const [agentId, tracker] of trackers) {
+        const pending = tracker.getPendingMutations();
+        if (pending.length === 0) continue;
+        const ok = await ui.requestDiffApproval({
+          tracker,
+          pending,
+          title: `STAGED CHANGES - Agent: ${agentId} (${pending.length})`,
+        });
+        if (ok) {
+          approvedAnyAgent = true;
+        } else {
+          executors.get(agentId)?.discardChanges();
+        }
+      }
+    } finally {
+      goalCoordinator?.onApprovalPaused(false, !approvedAnyAgent);
+    }
+    await ui.runSpinnerTask(
+      {
+        message: "Applying approved changes...",
+        doneMessage: "all changes applied",
+        failMessage: "some operations failed",
+      },
+      async () => {
+        const allErrors: string[] = [];
+        for (const [agentId, executor] of executors) {
+          const { errors } = executor.applyApprovedFromTracker();
+          allErrors.push(...errors.map((e) => `[${agentId}] ${e}`));
+        }
+        if (allErrors.length > 0) {
+          for (const e of allErrors) ui.onNotice("error", e);
+        } else {
+          ui.onNotice("success", "All approved changes applied.");
+        }
+      },
+    );
     return;
   }
 
@@ -387,8 +576,15 @@ async function runMultiAgentApprovalFlow(orchestrator: MultiAgentOrchestrator): 
   );
 }
 
-function displayExecutionResults(orchestrator: MultiAgentOrchestrator): void {
+function displayExecutionResults(orchestrator: MultiAgentOrchestrator, ui?: UiAdapter): void {
   const summary = orchestrator.getSummary();
+  if (ui?.mode === "enhanced") {
+    ui.onNotice(
+      summary.status === "completed" ? "success" : "warn",
+      `Multi-agent status=${summary.status} (${summary.strategy}) ${summary.poolStats.completedAgents}/${summary.poolStats.totalAgents} agents (${summary.poolStats.completionPercentage}%)`,
+    );
+    return;
+  }
   console.log(chalk.bold("\n📊 Execution Summary\n"));
   const statusColor = summary.status === "completed" ? chalk.green : chalk.red;
   console.log(`Status: ${statusColor(`● ${summary.status}`)}`);

@@ -10,6 +10,7 @@ import {
   normalizeWorkspacePath,
   upsertSessionRowAndFts,
 } from "./db";
+import { disposeAllGoalSettleTimers } from "./goal-coordinator";
 import { resetSessionStoreCache } from "./session-cache";
 
 // ── Types ──────────────────────────────────────────────────────────────────
@@ -657,6 +658,7 @@ export function flushSessionStore(): void {
 }
 
 export function _resetSessionStoreCache(): void {
+  disposeAllGoalSettleTimers();
   closeAllMemoryDbs();
   resetSessionStoreCache();
 }

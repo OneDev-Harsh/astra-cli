@@ -14,6 +14,7 @@ import {
 import { ActionHistoryManager } from "./action-history";
 import { ProjectContextLoader } from "./project-context";
 import { buildSessionStartupContext } from "./context-builder";
+import { goalManager } from "./goals";
 import { consumeSkipAutoResumeFlag } from "./runtime-flags";
 
 const C = {
@@ -95,10 +96,11 @@ export function beginSession(opts: {
     goal: opts.goal,
   });
 
-  // Automatically assemble Tier 1 context (ASTRA.md + pinned user memories) for new runs
+  // Automatically assemble Tier 1 context (ASTRA.md + goals + pinned user memories) for new runs
   const localMemory = ProjectContextLoader.findAndReadContext(opts.workspacePath);
   const projectContext = localMemory ? ProjectContextLoader.injectContextBlock(localMemory) : null;
   const assembled = buildSessionStartupContext({
+    sessionId: entry.id,
     workspacePath: opts.workspacePath,
     projectContext,
   });
@@ -290,6 +292,7 @@ function resumeSession(
     const localMemory = ProjectContextLoader.findAndReadContext(opts.workspacePath);
     const projectContext = localMemory ? ProjectContextLoader.injectContextBlock(localMemory) : null;
     const assembled = buildSessionStartupContext({
+      sessionId: entry.id,
       workspacePath: opts.workspacePath,
       projectContext,
     });
@@ -299,15 +302,6 @@ function resumeSession(
   // Mark old session as completed before chaining
   updateSession(prev.id, { status: "completed" });
 
-  // Assemble Tier 1 context: ASTRA.md > pinned user memories > rolling resumed session transcript
-  const localMemory = ProjectContextLoader.findAndReadContext(opts.workspacePath);
-  const projectContext = localMemory ? ProjectContextLoader.injectContextBlock(localMemory) : null;
-  const contextSummary = buildSessionStartupContext({
-    workspacePath: opts.workspacePath,
-    projectContext,
-    resumedSession: prev,
-  });
-
   const entry = createSession({
     workspacePath: opts.workspacePath,
     mode: opts.mode,
@@ -315,13 +309,24 @@ function resumeSession(
     previousSessionId: prev.id,
   });
 
-  // Carry forward pending tasks and touched files so the new session inherits them
+  // Carry forward open goals and pending tasks/files seamlessly
+  goalManager.carryForwardOpenGoals(prev.id, entry.id, opts.workspacePath);
   if (prev.pendingTasks?.length || prev.touchedFiles?.length) {
     updateSession(entry.id, {
       pendingTasks: prev.pendingTasks ?? [],
       touchedFiles: prev.touchedFiles ?? [],
     });
   }
+
+  // Assemble Tier 1 context: ASTRA.md > persistent goals > pinned user memories > rolling transcript
+  const localMemory = ProjectContextLoader.findAndReadContext(opts.workspacePath);
+  const projectContext = localMemory ? ProjectContextLoader.injectContextBlock(localMemory) : null;
+  const contextSummary = buildSessionStartupContext({
+    sessionId: entry.id,
+    workspacePath: opts.workspacePath,
+    projectContext,
+    resumedSession: prev,
+  });
 
   return {
     entry,
@@ -333,12 +338,31 @@ function resumeSession(
 
 /**
  * Heuristic: is a new goal "related" to a previous session?
- * Uses keyword overlap and recency (sessions older than 4h are less likely to be relevant).
+ * Uses short-window referential follow-up cues (< 5 min) plus keyword overlap & recency.
  */
 function isRelated(session: SessionEntry, newGoal: string): boolean {
   // Don't auto-resume sessions older than 4 hours unless interrupted
   const ageMs = Date.now() - new Date(session.updatedAt).getTime();
   if (ageMs > 4 * 60 * 60 * 1_000 && session.status !== "interrupted") return false;
+
+  const trimmedGoal = newGoal.trim();
+  if (!trimmedGoal) return false;
+
+  // Short-window follow-up continuity (< 5 min in the same workspace)
+  if (ageMs <= 5 * 60 * 1_000) {
+    const wordCount = trimmedGoal.split(/\s+/).filter(Boolean).length;
+    const hasReferentialCue =
+      /^(?:change|update|modify|fix|make\s+it|now\b|also\b|add\b|remove\b|tweak|adjust|refactor|turn|switch|set\b|rename|style)/i.test(
+        trimmedGoal,
+      ) ||
+      /\b(?:the\s+theme|bright(?:er)?|dark(?:er)?|colors?|that(?:\s+file)?|it|this(?:\s+file)?|same\s+(?:file|page)|above|previous)\b/i.test(
+        trimmedGoal,
+      );
+    if (hasReferentialCue || wordCount <= 12) {
+      return true;
+    }
+  }
+
   if (session.status === "completed" && ageMs > 30 * 60 * 1_000) return false;
 
   const tokens = (s: string) =>

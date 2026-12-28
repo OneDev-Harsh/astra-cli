@@ -7,10 +7,10 @@ import { ToolExecutor } from "../agent/tool-executor";
 import { createAgentTools } from "../agent/agent-tools";
 import { createReadOnlyDocumentTools } from "../agent/document-tools";
 import { defaultAgentConfig } from "../agent/types";
-import { runApprovalFlow } from "../agent/approval";
 import { createWebTools } from "../plan/web-tools";
-import { withSpinner } from "../../tui/spinner";
-import type { SpinnerContext, LanguageModelUsage } from "../../tui/spinner";
+import type { LanguageModelUsage, SpinnerContext } from "../../tui/spinner";
+import type { ModeExecutionOptions, UiAdapter } from "../../tui/ui-adapter.ts";
+import { detectCurrentUiModelInfo, getUiAdapter } from "../../tui/ui-manager.ts";
 import {
     buildCompactContextSummary,
     filterToolsForProfile,
@@ -20,12 +20,15 @@ import {
 import {
     beginSession,
     buildRetrievalHint,
+    buildSessionStartupContext,
     endSession,
     markSessionInterrupted,
     recordUserMessage,
     recordAgentMessage,
     flushSessionStore,
+    type ChatTurnMessage,
 } from "../../session";
+import { ProjectContextLoader } from "../../session/project-context";
 import { getConfig } from "../../config/index.ts";
 import { createReadOnlyMemoryTools } from "../agent/memory-tools";
 import { createSessionTools } from "../../session/session-tools";
@@ -138,31 +141,46 @@ function createStepFinishHandler(ctx: SpinnerContext, state: { lastStepTimestamp
 
 async function streamAgentCall(
     agent: any,
-    prompt: string,
+    input: string | ChatTurnMessage[],
     ctx: SpinnerContext,
-    options: { showReasoning: boolean; resolvedConfig?: ReturnType<typeof resolveProviderConfigSafe> },
+    options: {
+        showReasoning: boolean;
+        resolvedConfig?: ReturnType<typeof resolveProviderConfigSafe>;
+        abortSignal?: AbortSignal;
+        ui?: UiAdapter;
+    },
 ): Promise<string> {
     const stepTimingState = { lastStepTimestamp: Date.now() };
-    return streamAgentResponse(agent, prompt, ctx, {
+    return streamAgentResponse(agent, input, ctx, {
         showReasoning: options.showReasoning,
         onStepFinish: createStepFinishHandler(ctx, stepTimingState),
         resolvedConfig: options.resolvedConfig,
+        abortSignal: options.abortSignal,
+        ui: options.ui,
     });
 }
 
 /* ==========================================
    ASK MODE ORCHESTRATOR
    ========================================== */
-export async function runAskMode(preCapturedGoal?: string) {
-    console.log(chalk.bold("\n   Ask mode\n"));
+export async function runAskMode(preCapturedGoal?: string, options?: ModeExecutionOptions) {
+    const ui = options?.ui ?? getUiAdapter();
+    ui.setMode("ask");
+    ui.setModelInfo(detectCurrentUiModelInfo());
+
+    if (ui.mode === "legacy") {
+        console.log(chalk.bold("\n   Ask mode\n"));
+    }
 
     const preloadedModelPromise = getAgentModel();
     preloadedModelPromise.catch(() => {});
 
-    const goal = preCapturedGoal ?? await text({
-        message: "What would you like to ask about this codebase?",
-        placeholder: "Ask anything (read-only analysis)...",
-    });
+    const goal = preCapturedGoal ?? await ui.suspendForExternalPrompt(() =>
+        text({
+            message: "What would you like to ask about this codebase?",
+            placeholder: "Ask anything (read-only analysis)...",
+        }),
+    );
 
     if (isCancel(goal) || !goal.trim()) return;
 
@@ -171,7 +189,11 @@ export async function runAskMode(preCapturedGoal?: string) {
     } catch (modelErr) {
         const msg = modelErr instanceof Error ? modelErr.message : String(modelErr);
         logAndContinue("ask", modelErr, { phase: "model-init" });
-        console.error(chalk.red(`\n  ✗ ${msg}\n`));
+        if (ui.mode === "enhanced") {
+            ui.onNotice("error", msg);
+        } else {
+            console.error(chalk.red(`\n  ✗ ${msg}\n`));
+        }
         process.exitCode = 1;
         return;
     }
@@ -186,12 +208,36 @@ export async function runAskMode(preCapturedGoal?: string) {
     const executor = new ToolExecutor(tracker, config);
 
     try {
-        const { entry: sessionEntry, contextSummary } = beginSession({
-            workspacePath: config.codebasePath,
-            mode: "ask",
-            goal: goal.trim(),
-        });
-        recordUserMessage(sessionEntry.id, goal.trim());
+        const conversation = options?.conversation;
+        let sessionId: string;
+        let contextSummary: string | null = null;
+
+        if (conversation) {
+            conversation.setMode("ask");
+            sessionId = conversation.getSessionId();
+            const localMemory = ProjectContextLoader.findAndReadContext(config.codebasePath);
+            const projectContext = localMemory ? ProjectContextLoader.injectContextBlock(localMemory) : null;
+            const assembled = buildSessionStartupContext({
+                sessionId,
+                workspacePath: config.codebasePath,
+                projectContext,
+                workingSetBlock: conversation.buildWorkingSetBlock(),
+            });
+            contextSummary = assembled || null;
+        } else {
+            const began = beginSession({
+                workspacePath: config.codebasePath,
+                mode: "ask",
+                goal: goal.trim(),
+                resumeSessionId: options?.resumeSessionId,
+            });
+            sessionId = began.entry.id;
+            contextSummary = began.contextSummary;
+            recordUserMessage(sessionId, goal.trim());
+        }
+
+        ui.setSessionId(sessionId);
+        ui.onUserMessage(goal.trim());
 
         const resolvedConfig = resolveProviderConfigSafe();
         const appCfg = getConfig();
@@ -207,9 +253,14 @@ export async function runAskMode(preCapturedGoal?: string) {
             isDocumentRequest: isDocRequest,
         });
         const scopedContext = buildCompactContextSummary(contextSummary, resolvedConfig);
+        const promptContext = conversation
+            ? conversation.buildPromptContext(goal.trim(), { contextWindow: resolvedConfig?.contextWindow })
+            : null;
+        const streamInput: string | ChatTurnMessage[] = promptContext ? promptContext.messages : goal.trim();
 
         const instructions = [
             scopedContext ?? "",
+            promptContext?.compactedSummary ?? "",
             `Workspace root: ${config.codebasePath}`,
             "You are operating in a READ-ONLY context. File changes, tool installations, or command executions are disabled.",
             includeReadOnlyDocs
@@ -225,7 +276,7 @@ export async function runAskMode(preCapturedGoal?: string) {
             .filter(Boolean)
             .join("\n");
 
-        const optimizedModel = await getAgentModel(sessionEntry.id);
+        const optimizedModel = await getAgentModel(sessionId);
 
         const agent = new ToolLoopAgent({
             model: optimizedModel,
@@ -237,16 +288,41 @@ export async function runAskMode(preCapturedGoal?: string) {
         let resultText = "";
         const retryConfig = getRetryConfig();
 
+        const finalizeInteractiveOrStandalone = async (
+            summaryText: string,
+            statusOnStandalone: "completed" | "interrupted",
+        ): Promise<void> => {
+            if (conversation) {
+                await conversation.recordTurn({
+                    userPrompt: goal.trim(),
+                    assistantResponse: summaryText,
+                    mode: "ask",
+                    actions: tracker.getActions(),
+                });
+                return;
+            }
+            if (statusOnStandalone === "interrupted") {
+                markSessionInterrupted(sessionId);
+            }
+            await endSession(sessionId, tracker, summaryText);
+        };
+
         try {
             resultText = await withAiRetry(
                 () =>
-                    withSpinner(
+                    ui.runSpinnerTask(
                         {
                             message: "Thinking...",
                             doneMessage: "here's the answer",
                             failMessage: "couldn't get an answer",
                         },
-                        (ctx) => streamAgentCall(agent, goal.trim(), ctx, { showReasoning, resolvedConfig }),
+                        (ctx) =>
+                            streamAgentCall(agent, streamInput, ctx, {
+                                showReasoning,
+                                resolvedConfig,
+                                abortSignal: options?.abortSignal,
+                                ui,
+                            }),
                     ),
                 "The ask agent hit a provider error.",
                 {
@@ -264,77 +340,113 @@ export async function runAskMode(preCapturedGoal?: string) {
                 },
             );
         } catch (error) {
+            if (options?.abortSignal?.aborted) {
+                await finalizeInteractiveOrStandalone(resultText || "Interrupted by user.", "interrupted");
+                executor.discardChanges();
+                ui.onAssistantDone({ finishReason: "abort" });
+                return;
+            }
+
             logAndContinue("ask", error, {
                 phase: "primary-run",
-                sessionId: sessionEntry.id,
+                sessionId,
                 goal: goal.trim(),
             });
 
-            const manualRetry = await promptToRetryAiCall(
-                "Automatic retries exhausted. Would you like to try once more?",
-                error,
+            const manualRetry = await ui.suspendForExternalPrompt(() =>
+                promptToRetryAiCall(
+                    "Automatic retries exhausted. Would you like to try once more?",
+                    error,
+                ),
             );
 
             if (manualRetry) {
                 try {
-                    resultText = await withSpinner(
+                    resultText = await ui.runSpinnerTask(
                         {
                             message: "Thinking...",
                             doneMessage: "here's the answer",
                             failMessage: "couldn't get an answer",
                         },
-                        (ctx) => streamAgentCall(agent, goal.trim(), ctx, { showReasoning, resolvedConfig }),
+                        (ctx) =>
+                            streamAgentCall(agent, streamInput, ctx, {
+                                showReasoning,
+                                resolvedConfig,
+                                abortSignal: options?.abortSignal,
+                                ui,
+                            }),
                     );
                 } catch (finalError) {
                     logAndContinue("ask", finalError, {
                         phase: "manual-retry",
-                        sessionId: sessionEntry.id,
+                        sessionId,
                         goal: goal.trim(),
                     });
-                    markSessionInterrupted(sessionEntry.id);
-                    await endSession(sessionEntry.id, tracker, "Stopped after final manual retry failed.");
+                    await finalizeInteractiveOrStandalone("Stopped after final manual retry failed.", "interrupted");
                     executor.discardChanges();
+                    ui.onAssistantDone({ finishReason: "error" });
                     return;
                 }
             } else {
-                markSessionInterrupted(sessionEntry.id);
-                await endSession(sessionEntry.id, tracker, "Stopped after AI provider error (all retries exhausted).");
+                await finalizeInteractiveOrStandalone(
+                    "Stopped after AI provider error (all retries exhausted).",
+                    "interrupted",
+                );
                 executor.discardChanges();
+                ui.onAssistantDone({ finishReason: "error" });
                 return;
             }
         }
 
+        ui.onAssistantDone();
+
         const answer = resultText.trim() || "(agent returned empty response)";
         if (!resultText.trim()) {
-            console.log(chalk.dim(`\n${answer}\n`));
+            if (ui.mode === "enhanced") {
+                ui.onNotice("info", answer);
+            } else {
+                console.log(chalk.dim(`\n${answer}\n`));
+            }
         }
-        recordAgentMessage(sessionEntry.id, answer);
+        if (!conversation) {
+            recordAgentMessage(sessionId, answer);
+        }
 
-        const wantsSave = await confirm({
-            message: "Do you want to save this response to a .md file in the current directory?",
-            initialValue: false,
-        });
-
-        if (isCancel(wantsSave) || !wantsSave) {
-            await endSession(sessionEntry.id, tracker, answer);
+        // In enhanced interactive session, stay fluid without blocking on save-to-md prompt
+        if (ui.mode === "enhanced" || conversation) {
+            await finalizeInteractiveOrStandalone(answer, "completed");
             return;
         }
 
-        const filename = await text({
-            message: "Filename",
-            initialValue: "response.md",
-            validate: (v) => {
-                const s = (v ?? "").trim();
-                if (!s) return "Required";
-                if (s.includes("..") || s.includes("/") || s.includes("\\"))
-                    return "Do not specify path in filename";
-                if (!s.toLocaleLowerCase().endsWith(".md"))
-                    return "Must end with .md";
-            },
-        });
+        const wantsSave = await ui.suspendForExternalPrompt(() =>
+            confirm({
+                message: "Do you want to save this response to a .md file in the current directory?",
+                initialValue: false,
+            }),
+        );
+
+        if (isCancel(wantsSave) || !wantsSave) {
+            await finalizeInteractiveOrStandalone(answer, "completed");
+            return;
+        }
+
+        const filename = await ui.suspendForExternalPrompt(() =>
+            text({
+                message: "Filename",
+                initialValue: "response.md",
+                validate: (v) => {
+                    const s = (v ?? "").trim();
+                    if (!s) return "Required";
+                    if (s.includes("..") || s.includes("/") || s.includes("\\"))
+                        return "Do not specify path in filename";
+                    if (!s.toLocaleLowerCase().endsWith(".md"))
+                        return "Must end with .md";
+                },
+            }),
+        );
 
         if (isCancel(filename)) {
-            await endSession(sessionEntry.id, tracker, answer);
+            await finalizeInteractiveOrStandalone(answer, "completed");
             return;
         }
 
@@ -343,14 +455,17 @@ export async function runAskMode(preCapturedGoal?: string) {
         executor.createFile(cleanName, asMd(goal, answer));
         config.tools.allowFileCreation = false;
 
-        const ok = await runApprovalFlow(tracker);
+        const ok = await ui.requestDiffApproval({
+            tracker,
+            pending: tracker.getPendingMutations(),
+        });
         if (!ok) {
-            await endSession(sessionEntry.id, tracker, answer);
+            await finalizeInteractiveOrStandalone(answer, "completed");
             executor.discardChanges();
             return;
         }
 
-        await withSpinner(
+        await ui.runSpinnerTask(
             {
                 message: "Saving response...",
                 doneMessage: "response saved",
@@ -368,7 +483,7 @@ export async function runAskMode(preCapturedGoal?: string) {
             },
         );
 
-        await endSession(sessionEntry.id, tracker, answer);
+        await finalizeInteractiveOrStandalone(answer, "completed");
         executor.discardChanges();
     } finally {
         flushSessionStore();

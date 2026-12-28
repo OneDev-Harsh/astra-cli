@@ -22,6 +22,13 @@ import type {
   ShellPolicyMode,
   ThinkingMode,
   ToolProfile,
+  UiBannerAlign,
+  UiConfig,
+  UiDensity,
+  UiMode,
+  UiSidebarPosition,
+  UiThinkingMode,
+  UiToolOutputMode,
 } from "./types.ts";
 
 export const ASTRA_CONFIG_SCHEMA_ID = "https://astra.dev/config.json";
@@ -57,6 +64,12 @@ export const THINKING_MODES: ThinkingMode[] = ["auto", "on", "off"];
 export const SHELL_POLICY_MODES: ShellPolicyMode[] = ["ask", "allow-readonly", "allow-all"];
 export const RAG_EMBEDDING_PROVIDERS: RagEmbeddingProvider[] = ["none", "ollama", "openai-compatible"];
 export const RAG_DEVICES: RagDevice[] = ["cpu", "auto"];
+export const UI_MODES: UiMode[] = ["legacy", "enhanced"];
+export const UI_DENSITIES: UiDensity[] = ["comfortable", "compact"];
+export const UI_BANNER_ALIGNS: UiBannerAlign[] = ["left", "center"];
+export const UI_SIDEBAR_POSITIONS: UiSidebarPosition[] = ["right", "left"];
+export const UI_THINKING_MODES: UiThinkingMode[] = ["collapsed", "expanded", "hidden"];
+export const UI_TOOL_OUTPUT_MODES: UiToolOutputMode[] = ["summary", "full", "minimal"];
 
 function isLocalProviderType(provider: unknown): provider is LocalBackend {
   return typeof provider === "string" && LOCAL_BACKENDS.includes(provider as LocalBackend);
@@ -118,6 +131,7 @@ export function validateConfig(config: AstraConfig): string[] {
   validateSafety(issues, config.safety);
   validateMemory(issues, config.memory);
   validateRag(issues, config.rag);
+  validateUi(issues, config.ui);
   validatePermission(issues, "permission", config.permission);
   validateAgents(issues, config.agent);
   validateCommands(issues, config.command);
@@ -327,6 +341,109 @@ function validateRag(issues: string[], rag: RagConfig | undefined): void {
         (typeof rag.embedding.timeoutMs !== "number" || rag.embedding.timeoutMs < 500)
       ) {
         issues.push(`"rag.embedding.timeoutMs" must be a number >= 500.`);
+      }
+    }
+  }
+}
+
+function validateUi(issues: string[], ui: UiConfig | undefined): void {
+  if (ui === undefined) return;
+  if (ui === null || typeof ui !== "object" || Array.isArray(ui)) {
+    issues.push(`"ui" must be an object.`);
+    return;
+  }
+  if (ui.mode !== undefined && !UI_MODES.includes(ui.mode)) {
+    issues.push(`"ui.mode" must be one of ${UI_MODES.join(", ")} (got "${String(ui.mode)}").`);
+  }
+  if (ui.density !== undefined && !UI_DENSITIES.includes(ui.density)) {
+    issues.push(
+      `"ui.density" must be one of ${UI_DENSITIES.join(", ")} (got "${String(ui.density)}").`,
+    );
+  }
+  if (ui.banner !== undefined) {
+    if (ui.banner === null || typeof ui.banner !== "object" || Array.isArray(ui.banner)) {
+      issues.push(`"ui.banner" must be an object.`);
+    } else {
+      if (ui.banner.show !== undefined && typeof ui.banner.show !== "boolean") {
+        issues.push(`"ui.banner.show" must be a boolean.`);
+      }
+      if (ui.banner.glitter !== undefined && typeof ui.banner.glitter !== "boolean") {
+        issues.push(`"ui.banner.glitter" must be a boolean.`);
+      }
+      if (
+        ui.banner.collapseOnFirstPrompt !== undefined &&
+        typeof ui.banner.collapseOnFirstPrompt !== "boolean"
+      ) {
+        issues.push(`"ui.banner.collapseOnFirstPrompt" must be a boolean.`);
+      }
+      if (ui.banner.align !== undefined && !UI_BANNER_ALIGNS.includes(ui.banner.align)) {
+        issues.push(
+          `"ui.banner.align" must be one of ${UI_BANNER_ALIGNS.join(", ")} (got "${String(ui.banner.align)}").`,
+        );
+      }
+    }
+  }
+  if (ui.sidebar !== undefined) {
+    if (ui.sidebar === null || typeof ui.sidebar !== "object" || Array.isArray(ui.sidebar)) {
+      issues.push(`"ui.sidebar" must be an object.`);
+    } else {
+      if (ui.sidebar.enabled !== undefined && typeof ui.sidebar.enabled !== "boolean") {
+        issues.push(`"ui.sidebar.enabled" must be a boolean.`);
+      }
+      if (ui.sidebar.position !== undefined && !UI_SIDEBAR_POSITIONS.includes(ui.sidebar.position)) {
+        issues.push(
+          `"ui.sidebar.position" must be one of ${UI_SIDEBAR_POSITIONS.join(", ")} (got "${String(ui.sidebar.position)}").`,
+        );
+      }
+      if (
+        ui.sidebar.widthPercent !== undefined &&
+        (typeof ui.sidebar.widthPercent !== "number" ||
+          !Number.isFinite(ui.sidebar.widthPercent) ||
+          ui.sidebar.widthPercent < 15 ||
+          ui.sidebar.widthPercent > 50)
+      ) {
+        issues.push(`"ui.sidebar.widthPercent" must be a number between 15 and 50.`);
+      }
+      if (
+        ui.sidebar.minTerminalCols !== undefined &&
+        (typeof ui.sidebar.minTerminalCols !== "number" ||
+          !Number.isFinite(ui.sidebar.minTerminalCols) ||
+          ui.sidebar.minTerminalCols < 60)
+      ) {
+        issues.push(`"ui.sidebar.minTerminalCols" must be an integer >= 60.`);
+      }
+    }
+  }
+  if (ui.widgets !== undefined) {
+    if (ui.widgets === null || typeof ui.widgets !== "object" || Array.isArray(ui.widgets)) {
+      issues.push(`"ui.widgets" must be an object.`);
+    } else {
+      for (const key of ["goals", "context", "activity", "metrics", "sessionMeta", "shortcuts"] as const) {
+        if (ui.widgets[key] !== undefined && typeof ui.widgets[key] !== "boolean") {
+          issues.push(`"ui.widgets.${key}" must be a boolean.`);
+        }
+      }
+    }
+  }
+  if (ui.stream !== undefined) {
+    if (ui.stream === null || typeof ui.stream !== "object" || Array.isArray(ui.stream)) {
+      issues.push(`"ui.stream" must be an object.`);
+    } else {
+      if (ui.stream.showThinking !== undefined && !UI_THINKING_MODES.includes(ui.stream.showThinking)) {
+        issues.push(
+          `"ui.stream.showThinking" must be one of ${UI_THINKING_MODES.join(", ")} (got "${String(ui.stream.showThinking)}").`,
+        );
+      }
+      if (
+        ui.stream.showToolOutput !== undefined &&
+        !UI_TOOL_OUTPUT_MODES.includes(ui.stream.showToolOutput)
+      ) {
+        issues.push(
+          `"ui.stream.showToolOutput" must be one of ${UI_TOOL_OUTPUT_MODES.join(", ")} (got "${String(ui.stream.showToolOutput)}").`,
+        );
+      }
+      if (ui.stream.timestamps !== undefined && typeof ui.stream.timestamps !== "boolean") {
+        issues.push(`"ui.stream.timestamps" must be a boolean.`);
       }
     }
   }

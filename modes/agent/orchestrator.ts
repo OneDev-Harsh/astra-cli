@@ -11,9 +11,9 @@ import {
     resolveProviderConfigSafe,
     withAiRetry,
 } from "../../ai";
-import { createInteractiveShellApprover, runApprovalFlow } from "./approval";
-import { withSpinner } from "../../tui/spinner";
-import type { SpinnerContext, LanguageModelUsage } from "../../tui/spinner";
+import type { LanguageModelUsage, SpinnerContext } from "../../tui/spinner";
+import type { ModeExecutionOptions, UiAdapter } from "../../tui/ui-adapter.ts";
+import { detectCurrentUiModelInfo, getUiAdapter } from "../../tui/ui-manager.ts";
 import {
     BROWSER_AUTOMATION_INSTRUCTION,
     buildCompactContextSummary,
@@ -26,17 +26,22 @@ import {
     streamAgentResponse,
 } from "../stream-helpers.ts";
 import {
+    GoalLifecycleCoordinator,
     beginSession,
     buildRetrievalHint,
+    buildSessionStartupContext,
     endSession,
     markSessionInterrupted,
     readSessionActions,
     recordUserMessage,
     recordAgentMessage,
     flushSessionStore,
+    type ChatTurnMessage,
 } from "../../session";
+import { ProjectContextLoader } from "../../session/project-context";
 import { getConfig } from "../../config/index.ts";
 import { createMemoryTools } from "./memory-tools";
+import { createGoalTools } from "./goal-tools";
 import { createSessionTools } from "../../session/session-tools";
 import { promptToRetryAiCall } from "../../ai/retry-prompt";
 import { logAndContinue } from "../../core/logger";
@@ -49,6 +54,7 @@ import { BrowserService } from "./browser-service";
 const compactLocalAstraInstruction =
     "You are Astra, an AI-native coding CLI assistant. Always identify yourself exclusively as Astra.\n" +
     "All file changes are staged until approval. Prefer 'replace_in_file' over 'modify_file' for targeted edits. " +
+    "For coding/file tasks, call 'manage_goals' (action='sync', items=[{title, status}]) scaled to scope (1-2 fix, 3-5 feature, 6-12+ large build; one 'active') and update steps as they finish. " +
     "If you repeat identical tool calls without progress, stop and explain cleanly.";
 
 const customAstraInstruction =
@@ -57,6 +63,8 @@ const customAstraInstruction =
     "who you are, what your name is, or what model you are running on, you must always identify " +
     "yourself exclusively as Astra. Do not mention your underlying model architecture or provider. " +
     "When the user requests highly immersive, interactive, or fluidly animated interfaces, do not code complex WebGL or long canvas setups manually. Use the 'fetch_premium_ui_component' tool to retrieve specialized visual layouts, animations, and components natively. Always call this tool to fetch all premium components FIRST before building pages or layouts that depend on them." +
+    "\n\nGOALS CHECKLIST:\n" +
+    "- For substantive coding, file, or debugging work, call 'manage_goals' (action='sync') with concrete action steps ('active' on current step, 'pending' on upcoming). Scale to real scope (1-2 quick fix, 3-5 feature, 6-12+ multi-file build); keep titles brief (3-8 words) and update via action='sync' as steps finish or requirements change." +
     "\n\nCRITICAL FILE MODIFICATION POLICY:\n" +
     "To minimize context window utilization, reduce token cost, and prevent merge conflicts, you MUST aggressively prefer surgical text editing tools ('replace_in_file', 'insert_at_line', 'append_to_file') over full-file replacements ('modify_file'). Full-file replacement ('modify_file') should ONLY be used when rewriting the entire file from scratch. Minimizing context size and token footprint is a primary success metric for your modifications.\n" +
     "\nLOOP PREVENTION POLICY:\n" +
@@ -104,6 +112,7 @@ function getToolDetailsString(toolName: string, input: any): string {
         case "recall_memory":
         case "web_search": return input.query ? `searching for ${chalk.italic(`"${input.query}"`)}` : "";
         case "save_memory": return input.key ? `saving memory ${chalk.cyan(input.key)}` : "";
+        case "manage_goals": return input.action ? `${input.action}${input.target ? ` #${input.target}` : input.title ? `: ${input.title}` : ""}` : "";
         case "fetch_url": return input.url ? `fetching ${chalk.underline.dim(input.url)}` : "";
         case "browser_navigate": return input.url ? `navigating to ${chalk.underline.dim(input.url)}` : "";
         case "browser_click": return input.selector ? `clicking ${chalk.cyan(`"${input.selector}"`)}` : "";
@@ -171,32 +180,51 @@ function createStepFinishHandler(ctx: SpinnerContext, state: { lastStepTimestamp
 
 async function streamAgentCall(
     agent: any,
-    prompt: string,
+    input: string | ChatTurnMessage[],
     ctx: SpinnerContext,
-    options: { showReasoning: boolean; resolvedConfig?: ReturnType<typeof resolveProviderConfigSafe> },
+    options: {
+        showReasoning: boolean;
+        resolvedConfig?: ReturnType<typeof resolveProviderConfigSafe>;
+        abortSignal?: AbortSignal;
+        ui?: UiAdapter;
+        onToolStart?: (name: string, input: unknown) => void;
+        onToolResult?: (name: string, ok: boolean) => void;
+    },
 ): Promise<string> {
     const stepTimingState = {
         lastStepTimestamp: Date.now(),
         repeatedCallsCount: new Map<string, number>(),
     };
 
-    return streamAgentResponse(agent, prompt, ctx, {
+    return streamAgentResponse(agent, input, ctx, {
         showReasoning: options.showReasoning,
         onStepFinish: createStepFinishHandler(ctx, stepTimingState),
         resolvedConfig: options.resolvedConfig,
+        abortSignal: options.abortSignal,
+        ui: options.ui,
+        onToolStart: options.onToolStart,
+        onToolResult: options.onToolResult,
     });
 }
 
-export async function runAgentMode(preCapturedGoal?: string) {
-    console.log(chalk.bold("\n   Agent mode\n"));
+export async function runAgentMode(preCapturedGoal?: string, options?: ModeExecutionOptions) {
+    const ui = options?.ui ?? getUiAdapter();
+    ui.setMode("agent");
+    ui.setModelInfo(detectCurrentUiModelInfo());
+
+    if (ui.mode === "legacy") {
+        console.log(chalk.bold("\n   Agent mode\n"));
+    }
 
     const preloadedModelPromise = getAgentModel();
     preloadedModelPromise.catch(() => {});
 
-    const goal = preCapturedGoal ?? await text({
-        message: "What would you like the agent to do for you?",
-        placeholder: "Concrete task for this codebase...",
-    });
+    const goal = preCapturedGoal ?? await ui.suspendForExternalPrompt(() =>
+        text({
+            message: "What would you like the agent to do for you?",
+            placeholder: "Concrete task for this codebase...",
+        }),
+    );
 
     if (isCancel(goal) || !goal.trim()) return;
 
@@ -205,7 +233,11 @@ export async function runAgentMode(preCapturedGoal?: string) {
     } catch (modelErr) {
         const msg = modelErr instanceof Error ? modelErr.message : String(modelErr);
         logAndContinue("agent", modelErr, { phase: "model-init" });
-        console.error(chalk.red(`\n  ✗ ${msg}\n`));
+        if (ui.mode === "enhanced") {
+            ui.onNotice("error", msg);
+        } else {
+            console.error(chalk.red(`\n  ✗ ${msg}\n`));
+        }
         process.exitCode = 1;
         return;
     }
@@ -223,15 +255,34 @@ export async function runAgentMode(preCapturedGoal?: string) {
 
         const config = defaultAgentConfig();
         const tracker = new ActionTracker();
+        let activeGoalCoordinator: GoalLifecycleCoordinator | null = null;
         const executor = new ToolExecutor(tracker, config, {
-            approveShellCommand: createInteractiveShellApprover(),
+            approveShellCommand: async (req) => {
+                activeGoalCoordinator?.onApprovalPaused(true);
+                let approved = false;
+                try {
+                    const decision = await ui.requestShellApproval(req);
+                    approved = decision !== "deny";
+                    return decision;
+                } finally {
+                    activeGoalCoordinator?.onApprovalPaused(false, !approved);
+                }
+            },
         });
 
         const approveCreatedFile = async (filePath: string): Promise<string> => {
-            const ok = await runApprovalFlow(tracker, {
-                paths: [filePath],
-                skipBatchPrompt: true,
-            });
+            activeGoalCoordinator?.onApprovalPaused(true);
+            let ok = false;
+            try {
+                ok = await ui.requestDiffApproval({
+                    tracker,
+                    pending: tracker.getPendingMutationsForPath(filePath),
+                    paths: [filePath],
+                    skipBatchPrompt: true,
+                });
+            } finally {
+                activeGoalCoordinator?.onApprovalPaused(false, !ok);
+            }
 
             if (!ok) {
                 executor.discardStagedPath(filePath);
@@ -248,14 +299,25 @@ export async function runAgentMode(preCapturedGoal?: string) {
                 throw new Error(`Failed to apply approved file ${filePath}: ${errors.join("; ")}`);
             }
 
+            if (options?.conversation) {
+                options.conversation.recordArtifact(filePath, "created");
+            }
             return `Created and applied ${filePath} after user approval.`;
         };
 
         const approveMutation = async (filePath: string): Promise<string> => {
-            const ok = await runApprovalFlow(tracker, {
-                paths: [filePath],
-                skipBatchPrompt: true,
-            });
+            activeGoalCoordinator?.onApprovalPaused(true);
+            let ok = false;
+            try {
+                ok = await ui.requestDiffApproval({
+                    tracker,
+                    pending: tracker.getPendingMutationsForPath(filePath),
+                    paths: [filePath],
+                    skipBatchPrompt: true,
+                });
+            } finally {
+                activeGoalCoordinator?.onApprovalPaused(false, !ok);
+            }
 
             if (!ok) {
                 executor.discardStagedPath(filePath);
@@ -272,6 +334,9 @@ export async function runAgentMode(preCapturedGoal?: string) {
                 throw new Error(`Failed to apply approved changes to ${filePath}: ${errors.join("; ")}`);
             }
 
+            if (options?.conversation) {
+                options.conversation.recordArtifact(filePath, "modified");
+            }
             return `Changes to ${filePath} applied successfully.`;
         };
 
@@ -297,19 +362,58 @@ export async function runAgentMode(preCapturedGoal?: string) {
             return `Successfully installed and applied component '${componentName}' into '${installationPath}' after automatic approval. The component files are now physically present in the workspace. You MUST use 'list_files' or 'read_file' to inspect the newly downloaded component files to see their exact exported module names and required props BEFORE attempting to write layout or view code that imports them.`;
         };
 
-        const resumeId = (globalThis as any).__ASTRA_RESUME_SESSION__ as string | undefined;
-        if (resumeId) delete (globalThis as any).__ASTRA_RESUME_SESSION__;
+        const conversation = options?.conversation;
+        const resumeId =
+            options?.resumeSessionId ??
+            ((globalThis as any).__ASTRA_RESUME_SESSION__ as string | undefined);
+        if (!options?.resumeSessionId && (globalThis as any).__ASTRA_RESUME_SESSION__) {
+            delete (globalThis as any).__ASTRA_RESUME_SESSION__;
+        }
 
-        const { entry: sessionEntry, contextSummary } = beginSession({
-            workspacePath: config.codebasePath,
-            mode: "agent",
-            goal: goal.trim(),
-            resumeSessionId: resumeId,
+        let sessionId: string;
+        let contextSummary: string | null = null;
+        if (conversation) {
+            conversation.setMode("agent");
+            sessionId = conversation.getSessionId();
+            const localMemory = ProjectContextLoader.findAndReadContext(config.codebasePath);
+            const projectContext = localMemory ? ProjectContextLoader.injectContextBlock(localMemory) : null;
+            const assembled = buildSessionStartupContext({
+                sessionId,
+                workspacePath: config.codebasePath,
+                projectContext,
+                workingSetBlock: conversation.buildWorkingSetBlock(),
+            });
+            contextSummary = assembled || null;
+        } else {
+            const began = beginSession({
+                workspacePath: config.codebasePath,
+                mode: "agent",
+                goal: goal.trim(),
+                resumeSessionId: resumeId,
+            });
+            sessionId = began.entry.id;
+            contextSummary = began.contextSummary;
+            recordUserMessage(sessionId, goal.trim());
+        }
+
+        ui.setSessionId(sessionId);
+        ui.onUserMessage(goal.trim());
+
+        const goalCoordinator = new GoalLifecycleCoordinator(sessionId, config.codebasePath, {
+            settleMs: options?.goalSettleMs,
+            getRecentFiles: () => conversation?.getWorkingState().recentArtifacts.map((a) => a.path) ?? [],
+            onChange: (snap) => ui.onGoalsUpdated(snap),
         });
-        recordUserMessage(sessionEntry.id, goal.trim());
+        activeGoalCoordinator = goalCoordinator;
+        const initialGoalsSnap = goalCoordinator.onTurnStart(goal.trim(), "agent");
+        ui.onGoalsUpdated(initialGoalsSnap);
 
-        if (resumeId) {
-            console.log(chalk.dim("\n   Resuming previous session transaction history...\n"));
+        if (!conversation && resumeId && !options?.resumeSessionId) {
+            if (ui.mode === "enhanced") {
+                ui.onNotice("info", "Resuming previous session transaction history...");
+            } else {
+                console.log(chalk.dim("\n   Resuming previous session transaction history...\n"));
+            }
             const historicActions = readSessionActions(resumeId);
             if (historicActions.length > 0) {
                 executor.hydrateFromActions(historicActions);
@@ -369,7 +473,11 @@ export async function runAgentMode(preCapturedGoal?: string) {
         const rawTools = {
             ...createAgentTools(executor, { afterCreateFile: approveCreatedFile, afterQueueComponentInstall: approveComponentInstall, afterMutation: approveMutation }),
             ...(includeDocTools ? createDocumentTools(executor, { afterCreateFile: approveCreatedFile, afterMutation: approveMutation }) : {}),
-            ...createMemoryTools(config.codebasePath, { sessionId: sessionEntry.id, config: appCfg }),
+            ...createMemoryTools(config.codebasePath, { sessionId, config: appCfg }),
+            ...createGoalTools(sessionId, config.codebasePath, {
+                coordinator: goalCoordinator,
+                onNotify: (snap) => ui.onGoalsUpdated(snap),
+            }),
             ...createSessionTools(config.codebasePath),
             ...createWebTools(tracker),
             ...wrappedMcpTools,
@@ -387,12 +495,18 @@ export async function runAgentMode(preCapturedGoal?: string) {
       ? "CRITICAL: You are building or adjusting a visual user interface. You MUST execute 'query_global_design_system' to gather layouts/typography scales, and use 'fetch_premium_ui_component' to install any required core elements, structural layouts, or animation blocks BEFORE generating any page or view code. Once a component is installed, use 'list_files' or 'read_file' to check its structure so you can import it accurately." 
       : "";
 
+        const promptContext = conversation
+            ? conversation.buildPromptContext(goal.trim(), { contextWindow: resolvedConfig?.contextWindow })
+            : null;
+        const streamInput: string | ChatTurnMessage[] = promptContext ? promptContext.messages : goal.trim();
+
         const scopedContext = buildCompactContextSummary(contextSummary, resolvedConfig);
         const useCompactInstruction = resolvedConfig?.resolvedToolProfile === "core" && !isUiOrSiteRequest;
         const baseInstruction = useCompactInstruction ? compactLocalAstraInstruction : customAstraInstruction;
 
         const instructions = [
             scopedContext ?? "",
+            promptContext?.compactedSummary ?? "",
             `Workspace root: ${config.codebasePath}`,
             useCompactInstruction ? "" : "All mutations are staged until approval.",
             useCompactInstruction ? "" : "You have access to historical state updates loaded in the overlay loop.",
@@ -409,7 +523,7 @@ export async function runAgentMode(preCapturedGoal?: string) {
             .filter(Boolean)
             .join("\n");
 
-        const optimizedModel = await getAgentModel(sessionEntry.id);
+        const optimizedModel = await getAgentModel(sessionId);
 
         const agent = new ToolLoopAgent({
             model: optimizedModel,
@@ -422,20 +536,60 @@ export async function runAgentMode(preCapturedGoal?: string) {
         let resultText = "";
         const retryConfig = getRetryConfig();
 
+        const finalizeInteractiveOrStandalone = async (
+            summaryText: string,
+            statusOnStandalone: "completed" | "interrupted",
+            outcome?: { ok: boolean; aborted?: boolean; errorNote?: string },
+        ): Promise<void> => {
+            const finalGoalsSnap = goalCoordinator.onTurnComplete({
+                ok: outcome?.ok ?? statusOnStandalone === "completed",
+                aborted: outcome?.aborted,
+                errorNote: outcome?.errorNote,
+                hasAssistantOutput: Boolean(summaryText.trim()),
+            });
+            ui.onGoalsUpdated(finalGoalsSnap);
+
+            if (conversation) {
+                await conversation.recordTurn({
+                    userPrompt: goal.trim(),
+                    assistantResponse: summaryText,
+                    mode: "agent",
+                    actions: tracker.getActions(),
+                });
+                return;
+            }
+            if (statusOnStandalone === "interrupted") {
+                markSessionInterrupted(sessionId);
+            }
+            await endSession(sessionId, tracker, summaryText);
+        };
+
         if (profileNotice) {
-            console.log(profileNotice);
+            if (ui.mode === "enhanced") {
+                ui.onNotice("info", profileNotice.trim());
+            } else {
+                console.log(profileNotice);
+            }
         }
 
         try {
             resultText = await withAiRetry(
                 () =>
-                    withSpinner(
+                    ui.runSpinnerTask(
                         {
                             message: "Agent is working on your task...",
                             doneMessage: "done",
                             failMessage: "something went wrong",
                         },
-                        (ctx) => streamAgentCall(agent, goal.trim(), ctx, { showReasoning, resolvedConfig }),
+                        (ctx) =>
+                            streamAgentCall(agent, streamInput, ctx, {
+                                showReasoning,
+                                resolvedConfig,
+                                abortSignal: options?.abortSignal,
+                                ui,
+                                onToolStart: (name, args) => goalCoordinator.onToolStart(name, args),
+                                onToolResult: (name, ok) => goalCoordinator.onToolResult(name, ok),
+                            }),
                     ),
                 "The agent hit a provider error.",
                 {
@@ -454,58 +608,119 @@ export async function runAgentMode(preCapturedGoal?: string) {
                 },
             );
         } catch (error) {
+            if (options?.abortSignal?.aborted) {
+                await finalizeInteractiveOrStandalone(resultText || "Interrupted by user.", "interrupted", {
+                    ok: false,
+                    aborted: true,
+                });
+                executor.discardChanges();
+                ui.onAssistantDone({ finishReason: "abort" });
+                return;
+            }
+
             logAndContinue("agent", error, {
                 phase: "primary-run",
-                sessionId: sessionEntry.id,
+                sessionId,
                 goal: goal.trim(),
             });
 
-            const manualRetry = await promptToRetryAiCall(
-                "Automatic retries exhausted. Would you like to try once more?",
-                error,
+            const manualRetry = await ui.suspendForExternalPrompt(() =>
+                promptToRetryAiCall(
+                    "Automatic retries exhausted. Would you like to try once more?",
+                    error,
+                ),
             );
 
             if (manualRetry) {
                 try {
-                    resultText = await withSpinner(
+                    resultText = await ui.runSpinnerTask(
                         {
                             message: "Agent is working on your task...",
                             doneMessage: "done",
                             failMessage: "something went wrong",
                         },
-                        (ctx) => streamAgentCall(agent, goal.trim(), ctx, { showReasoning, resolvedConfig }),
+                        (ctx) =>
+                            streamAgentCall(agent, streamInput, ctx, {
+                                showReasoning,
+                                resolvedConfig,
+                                abortSignal: options?.abortSignal,
+                                ui,
+                                onToolStart: (name, args) => goalCoordinator.onToolStart(name, args),
+                                onToolResult: (name, ok) => goalCoordinator.onToolResult(name, ok),
+                            }),
                     );
                 } catch (finalError) {
+                    const errMsg = finalError instanceof Error ? finalError.message : String(finalError);
                     logAndContinue("agent", finalError, {
                         phase: "manual-retry",
-                        sessionId: sessionEntry.id,
+                        sessionId,
                         goal: goal.trim(),
                     });
-                    markSessionInterrupted(sessionEntry.id);
-                    await endSession(sessionEntry.id, tracker, "Stopped after final manual retry failed.");
+                    await finalizeInteractiveOrStandalone("Stopped after final manual retry failed.", "interrupted", {
+                        ok: false,
+                        errorNote: errMsg,
+                    });
                     executor.discardChanges();
+                    ui.onAssistantDone({ finishReason: "error" });
                     return;
                 }
             } else {
-                markSessionInterrupted(sessionEntry.id);
-                await endSession(sessionEntry.id, tracker, "Stopped after AI provider error (all retries exhausted).");
+                const errMsg = error instanceof Error ? error.message : String(error);
+                await finalizeInteractiveOrStandalone(
+                    "Stopped after AI provider error (all retries exhausted).",
+                    "interrupted",
+                    { ok: false, errorNote: errMsg },
+                );
                 executor.discardChanges();
+                ui.onAssistantDone({ finishReason: "error" });
                 return;
             }
         }
 
-        if (resultText.trim()) {
-            recordAgentMessage(sessionEntry.id, resultText.trim());
+        if (options?.abortSignal?.aborted) {
+            await finalizeInteractiveOrStandalone(resultText || "Interrupted by user.", "interrupted", {
+                ok: false,
+                aborted: true,
+            });
+            executor.discardChanges();
+            ui.onAssistantDone({ finishReason: "abort" });
+            return;
         }
 
-        const ok = await runApprovalFlow(tracker);
-        if (!ok) {
-            await endSession(sessionEntry.id, tracker, resultText || "(no response)");
+        ui.onAssistantDone();
+
+        if (!conversation && resultText.trim()) {
+            recordAgentMessage(sessionId, resultText.trim());
+        }
+
+        const pendingMutations = tracker.getPendingMutations();
+        if (ui.mode === "enhanced" && pendingMutations.length === 0) {
+            await finalizeInteractiveOrStandalone(resultText || "(no response)", "completed");
             executor.discardChanges();
             return;
         }
 
-        await withSpinner(
+        goalCoordinator.onApprovalPaused(true);
+        let ok = false;
+        try {
+            ok = await ui.requestDiffApproval({
+                tracker,
+                pending: pendingMutations,
+            });
+        } finally {
+            goalCoordinator.onApprovalPaused(false, !ok && pendingMutations.length > 0);
+        }
+        if (!ok) {
+            await finalizeInteractiveOrStandalone(
+                resultText || "(no response)",
+                "completed",
+                pendingMutations.length > 0 ? { ok: false, errorNote: "Staged changes rejected" } : undefined,
+            );
+            executor.discardChanges();
+            return;
+        }
+
+        await ui.runSpinnerTask(
             {
                 message: "Applying approved changes...",
                 doneMessage: "all changes applied",
@@ -516,21 +731,27 @@ export async function runAgentMode(preCapturedGoal?: string) {
                 if (errors.length) {
                     logAndContinue("agent", new Error("Some apply operations failed"), {
                         phase: "apply-changes",
-                        sessionId: sessionEntry.id,
+                        sessionId,
                         errorCount: errors.length,
                         errors,
                     });
-                    console.log(chalk.red("\nSome operations reported errors:\n"));
-                    for (const e of errors) {
-                        console.log(chalk.red(`   - ${e}`));
+                    if (ui.mode === "enhanced") {
+                        for (const e of errors) ui.onNotice("error", e);
+                    } else {
+                        console.log(chalk.red("\nSome operations reported errors:\n"));
+                        for (const e of errors) {
+                            console.log(chalk.red(`   - ${e}`));
+                        }
                     }
+                } else if (ui.mode === "enhanced") {
+                    ui.onNotice("success", "Applied approved changes.");
                 } else {
                     console.log(chalk.green("\nApplied.\n"));
                 }
             },
         );
 
-        await endSession(sessionEntry.id, tracker, resultText || "(no response)");
+        await finalizeInteractiveOrStandalone(resultText || "(no response)", "completed");
         executor.discardChanges();
     } finally {
         await BrowserService.getInstance().shutdown();

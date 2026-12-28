@@ -57,6 +57,90 @@ export type ShellPolicyMode = "ask" | "allow-readonly" | "allow-all";
 export type RagDevice = "cpu" | "auto";
 export type RagEmbeddingProvider = "none" | "ollama" | "openai-compatible";
 
+export type UiMode = "legacy" | "enhanced";
+export type UiDensity = "comfortable" | "compact";
+export type UiBannerAlign = "left" | "center";
+export type UiSidebarPosition = "right" | "left";
+export type UiThinkingMode = "collapsed" | "expanded" | "hidden";
+export type UiToolOutputMode = "summary" | "full" | "minimal";
+
+export interface UiBannerConfig {
+  show?: boolean;
+  align?: UiBannerAlign;
+  glitter?: boolean;
+  collapseOnFirstPrompt?: boolean;
+}
+
+export interface UiSidebarConfig {
+  enabled?: boolean;
+  position?: UiSidebarPosition;
+  widthPercent?: number;
+  minTerminalCols?: number;
+}
+
+export interface UiWidgetsConfig {
+  goals?: boolean;
+  context?: boolean;
+  activity?: boolean;
+  metrics?: boolean;
+  sessionMeta?: boolean;
+  shortcuts?: boolean;
+}
+
+export interface UiStreamConfig {
+  showThinking?: UiThinkingMode;
+  showToolOutput?: UiToolOutputMode;
+  timestamps?: boolean;
+}
+
+export interface UiConfig {
+  mode?: UiMode;
+  density?: UiDensity;
+  banner?: UiBannerConfig;
+  sidebar?: UiSidebarConfig;
+  widgets?: UiWidgetsConfig;
+  stream?: UiStreamConfig;
+}
+
+export interface ResolvedUiConfig {
+  mode: UiMode;
+  density: UiDensity;
+  banner: Required<UiBannerConfig>;
+  sidebar: Required<UiSidebarConfig>;
+  widgets: Required<UiWidgetsConfig>;
+  stream: Required<UiStreamConfig>;
+}
+
+export const DEFAULT_UI_CONFIG: ResolvedUiConfig = {
+  mode: "legacy",
+  density: "comfortable",
+  banner: {
+    show: true,
+    align: "center",
+    glitter: true,
+    collapseOnFirstPrompt: true,
+  },
+  sidebar: {
+    enabled: true,
+    position: "right",
+    widthPercent: 28,
+    minTerminalCols: 100,
+  },
+  widgets: {
+    goals: true,
+    context: true,
+    activity: true,
+    metrics: false,
+    sessionMeta: false,
+    shortcuts: false,
+  },
+  stream: {
+    showThinking: "collapsed",
+    showToolOutput: "summary",
+    timestamps: false,
+  },
+};
+
 export interface SafetyConfig {
   /** Shell execution policy for run_command / run_background_command. */
   shellPolicy?: ShellPolicyMode;
@@ -287,6 +371,8 @@ export interface AstraConfig {
   memory?: MemoryConfig;
   /** On-device Hybrid RAG workspace indexing settings. */
   rag?: RagConfig;
+  /** Dual TUI configuration (`legacy` | `enhanced`). */
+  ui?: UiConfig;
   experimental?: Record<string, unknown>;
 }
 
@@ -319,4 +405,5 @@ export const DEFAULT_CONFIG: AstraConfig = {
       timeoutMs: 8000,
     },
   },
+  ui: DEFAULT_UI_CONFIG,
 };

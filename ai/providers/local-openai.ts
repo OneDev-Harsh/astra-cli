@@ -1,12 +1,12 @@
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import {
   extractJsonMiddleware,
-  extractReasoningMiddleware,
   wrapLanguageModel,
   type LanguageModel,
   type LanguageModelMiddleware,
 } from "ai";
 import { getLocalPreset, isLocalProvider, normalizeOpenAIBaseUrl } from "./presets.ts";
+import { createRobustReasoningMiddleware } from "./reasoning-parser.ts";
 import {
   LocalProviderError,
   type ProviderAdapter,
@@ -278,7 +278,7 @@ export function createLocalLanguageModel(config: ResolvedProviderConfig): Langua
 
   const rawModel = provider.chatModel(config.modelId);
   const middleware: LanguageModelMiddleware[] = [
-    extractReasoningMiddleware({ tagName: "think" }),
+    createRobustReasoningMiddleware(),
   ];
 
   return wrapLanguageModel({

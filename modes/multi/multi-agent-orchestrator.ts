@@ -21,6 +21,7 @@ import type { ShellPolicyMode } from "../../config/index.ts";
 import { getConfig } from "../../config/index.ts";
 import { createAgentTools } from "../agent/agent-tools";
 import { createMemoryTools, createReadOnlyMemoryTools } from "../agent/memory-tools";
+import { createGoalTools } from "../agent/goal-tools";
 import {
   ALL_DOCUMENT_TOOL_NAMES,
   MUTATING_DOCUMENT_TOOL_NAMES,
@@ -67,12 +68,13 @@ export function selectRoleTools(
     }
   }
 
-  // Defense-in-depth: never expose mutating doc or memory-write tools on read-only roles
+  // Defense-in-depth: never expose mutating doc, memory-write, or goal-write tools on read-only roles
   if (agentConfig.role === "researcher" || agentConfig.role === "reviewer" || agentConfig.role === "coordinator") {
     for (const mutName of MUTATING_DOCUMENT_TOOL_NAMES) {
       delete filtered[mutName];
     }
     delete filtered["save_memory"];
+    delete filtered["manage_goals"];
   }
 
   return filtered;
@@ -391,10 +393,15 @@ export class MultiAgentOrchestrator {
       agentConfig.role === "implementer" || agentConfig.role === "custom"
         ? createMemoryTools(defaultAgentConfig().codebasePath, { config: appCfg })
         : createReadOnlyMemoryTools(defaultAgentConfig().codebasePath, { config: appCfg });
+    const goalTools =
+      agentConfig.role === "implementer" || agentConfig.role === "custom"
+        ? createGoalTools(this.workflow.id, defaultAgentConfig().codebasePath)
+        : {};
     const allTools = {
       ...createAgentTools(executor),
       ...docTools,
       ...memoryTools,
+      ...goalTools,
     };
     const tools = this._filterToolsForAgent(allTools, agentConfig);
     const model = await this._getModelForAgent(agentConfig);

@@ -19,8 +19,8 @@
 import fs from "fs";
 import path from "path";
 import { homedir } from "os";
-import type { AstraConfig } from "./types.ts";
-import { DEFAULT_CONFIG } from "./types.ts";
+import type { AstraConfig, ResolvedUiConfig, UiMode } from "./types.ts";
+import { DEFAULT_CONFIG, DEFAULT_UI_CONFIG } from "./types.ts";
 import { substituteConfig } from "./variables.ts";
 
 // ── Types ──────────────────────────────────────────────────────────────────
@@ -332,5 +332,74 @@ export function migrateLegacyEnv(force = false): MigrationResult {
     message:
       `Migrated settings to ${targetPath}. ` +
       `API keys stay in ${legacyPath} (secrets are never copied into astra.json).`,
+  };
+}
+
+// ── UI Config Resolution & Precedence ──────────────────────────────────────
+
+let _runtimeUiModeOverride: UiMode | undefined;
+
+export function parseUiMode(raw: string): UiMode {
+  const clean = raw.trim().toLowerCase();
+  if (clean === "legacy" || clean === "enhanced") {
+    return clean;
+  }
+  throw new Error(`Invalid UI mode "${raw}". Expected "legacy" or "enhanced".`);
+}
+
+export function setRuntimeUiModeOverride(mode?: UiMode): void {
+  _runtimeUiModeOverride = mode;
+}
+
+export function getRuntimeUiModeOverride(): UiMode | undefined {
+  return _runtimeUiModeOverride;
+}
+
+function getEnvUiMode(): UiMode | undefined {
+  const raw = process.env["ASTRA_UI_MODE"];
+  if (!raw || !raw.trim()) return undefined;
+  const clean = raw.trim().toLowerCase();
+  return clean === "enhanced" || clean === "legacy" ? clean : undefined;
+}
+
+/**
+ * Resolve effective UI config with strict precedence:
+ *   explicit arg > CLI runtime override (`--ui`) > `ASTRA_UI_MODE` > merged `astra.json` > default (`legacy`)
+ */
+export function resolveUiConfig(explicitMode?: UiMode): ResolvedUiConfig {
+  const cfg = getConfig();
+  const ui = cfg.ui;
+  const mode: UiMode =
+    explicitMode ?? _runtimeUiModeOverride ?? getEnvUiMode() ?? ui?.mode ?? DEFAULT_UI_CONFIG.mode;
+
+  return {
+    mode,
+    density: ui?.density ?? DEFAULT_UI_CONFIG.density,
+    banner: {
+      show: ui?.banner?.show ?? DEFAULT_UI_CONFIG.banner.show,
+      align: ui?.banner?.align ?? DEFAULT_UI_CONFIG.banner.align,
+      glitter: ui?.banner?.glitter ?? DEFAULT_UI_CONFIG.banner.glitter,
+      collapseOnFirstPrompt:
+        ui?.banner?.collapseOnFirstPrompt ?? DEFAULT_UI_CONFIG.banner.collapseOnFirstPrompt,
+    },
+    sidebar: {
+      enabled: ui?.sidebar?.enabled ?? DEFAULT_UI_CONFIG.sidebar.enabled,
+      position: ui?.sidebar?.position ?? DEFAULT_UI_CONFIG.sidebar.position,
+      widthPercent: ui?.sidebar?.widthPercent ?? DEFAULT_UI_CONFIG.sidebar.widthPercent,
+      minTerminalCols: ui?.sidebar?.minTerminalCols ?? DEFAULT_UI_CONFIG.sidebar.minTerminalCols,
+    },
+    widgets: {
+      goals: ui?.widgets?.goals ?? DEFAULT_UI_CONFIG.widgets.goals,
+      context: ui?.widgets?.context ?? DEFAULT_UI_CONFIG.widgets.context,
+      activity: ui?.widgets?.activity ?? DEFAULT_UI_CONFIG.widgets.activity,
+      metrics: ui?.widgets?.metrics ?? DEFAULT_UI_CONFIG.widgets.metrics,
+      sessionMeta: ui?.widgets?.sessionMeta ?? DEFAULT_UI_CONFIG.widgets.sessionMeta,
+      shortcuts: ui?.widgets?.shortcuts ?? DEFAULT_UI_CONFIG.widgets.shortcuts,
+    },
+    stream: {
+      showThinking: ui?.stream?.showThinking ?? DEFAULT_UI_CONFIG.stream.showThinking,
+      showToolOutput: ui?.stream?.showToolOutput ?? DEFAULT_UI_CONFIG.stream.showToolOutput,
+      timestamps: ui?.stream?.timestamps ?? DEFAULT_UI_CONFIG.stream.timestamps,
+    },
   };
 }

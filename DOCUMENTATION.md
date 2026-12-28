@@ -16,7 +16,7 @@
 4. [Environment Variables & Configuration](#4-environment-variables--configuration)
 5. [Commands](#5-commands)
 6. [Interaction Modes — Deep Dive](#6-interaction-modes--deep-dive)
-   - 6.1 [Wakeup & Top-Level Mode Selection](#61-wakeup--top-level-mode-selection)
+   - 6.1 [Wakeup, Dual UI & Antigravity-Style Autonomous Goals](#61-wakeup-dual-ui--antigravity-style-autonomous-goals)
    - 6.2 [CLI Mode Loop](#62-cli-mode-loop)
    - 6.3 [Agent Mode](#63-agent-mode)
    - 6.4 [Ask Mode](#64-ask-mode)
@@ -57,7 +57,8 @@ A standalone **arcade** with 6 mini-games (HTML canvas) is also included.
 ## 2. Feature Overview
 
 - **Five interaction modes** — Auto, Agent, Ask, Plan, and Multi-Agent
-- **80+ built-in tools** — 39 core/dev/UI/web/MCP tools, 10 native document tools (`.docx`/`.xlsx`/`.pptx`/`.pdf`), 3 Hybrid RAG & user memory tools (`search_workspace`, `recall_memory`, `save_memory`), 26 Bun-native CDP browser automation tools, 3 session tools, `web_crawl`, plus dynamically registered MCP server tools
+- **80+ built-in tools** — 39 core/dev/UI/web/MCP tools, 10 native document tools (`.docx`/`.xlsx`/`.pptx`/`.pdf`), 3 Hybrid RAG & user memory tools (`search_workspace`, `recall_memory`, `save_memory`), declarative `manage_goals` (`action="sync"`), 26 Bun-native CDP browser automation tools, 3 session tools, `web_crawl`, plus dynamically registered MCP server tools
+- **Dual Terminal UI (`legacy` & `enhanced`) & Antigravity-Style Autonomous Goals (`tui/`, `session/goals.ts`, `session/goal-coordinator.ts`)** — Switch seamlessly (`Tab` / `F2` / `/ui legacy|enhanced`) between classic `legacy` prompts and a pure-TS differential `enhanced` shell featuring a progress-bar-free `GOALS` checklist (auto-populated by scope, updated via live tool hooks & declarative sync, `[||]` paused during modals, auto-archived on completion), scrollable `/` command palette (`command-palette.ts`), dual-channel `<think>` splitter with monotonic elapsed timers (`reasoning-parser.ts`, `stream-state.ts`), and continuous multi-turn memory (`conversation-memory.ts`).
 - **Unified SQLite WAL Memory & On-Device Hybrid RAG (`session/db.ts`, `core/rag/`, `core/memory/`)** — Single `bun:sqlite` WAL database (`<configDir>/memory.db`) with `porter unicode61` FTS5 tables (`sessions_fts`, `file_chunks_fts`, `user_memories_fts`), automatic one-time migration from legacy JSON stores, fail-closed secret scanning and secret filtering, optional CPU-only Ollama embeddings (`num_gpu: 0`) via RRF fusion, and a 3-tier token-budget context pipeline (`context-builder.ts`)
 - **Native Office & PDF Engines (`core/documents/`)** — Pure-JS/TS in-memory creation, inspection, paginated reading, and lossless surgical editing for Word (`.docx`), Excel (`.xlsx`), PowerPoint (`.pptx`), and PDF (`.pdf`) via lazy `await import(...)` loaders (zero cold-start tax)
 - **Browser Automation via Bun-Native CDP (`cdp-browser.ts`)** — Singleton Chromium/Chrome/Edge controller (`browser-service.ts`) with 26 tools (navigation, history, clicking, typing, form filling, key presses, waiting, scrolling, viewport sizing, page snapshots, HTML extraction, workspace-confined screenshots, tab lifecycle, and JS evaluation)
@@ -248,14 +249,15 @@ Astra uses **Commander** (`commander@^15.0.0`) for CLI argument parsing.
 ### `astra` (Default Action & Options)
 
 ```
-astra [-a | --auto] [-m <mode> | --mode <mode>] [--profile <name>] [--provider <provider>] [--model <model>] [--base-url <url>] [--no-think] [--tool-profile <profile>] [--shell-policy <policy>] [prompt...]
+astra [-a | --auto] [-m <mode> | --mode <mode>] [--ui <legacy|enhanced>] [--profile <name>] [--provider <provider>] [--model <model>] [--base-url <url>] [--no-think] [--tool-profile <profile>] [--shell-policy <policy>] [prompt...]
 ```
 
 - **With prompt:** `astra "fix the bug"` → joins words and invokes **`runAgentMode()`** directly.
 - **`-a, --auto`:** routes the prompt via `runAutoMode()` intent detection (`astra --auto "explain how this works"`).
 - **`-m, --mode <mode>`:** explicitly invokes `agent`, `ask`, `plan`, `multi`, or `auto`.
+- **`--ui <legacy|enhanced>`:** selects the interactive terminal UI (`legacy` default, or `enhanced` anchored pure-TS TUI when running in a TTY; non-TTY / piped invocations safely stay on `legacy`). Also configurable via `ASTRA_UI_MODE` and `astra.json`'s `ui` section (`mode`, `density`, `banner`, `sidebar`, `widgets`, `stream`).
 - **Provider override flags (`--profile`, `--provider`, `--model`, `--base-url`, `--no-think`, `--tool-profile`):** applied via `program.hook("preAction")` through `setRuntimeModelOverrides()`.
-- **Without prompt or flags:** `astra` → falls back to `runWakeup()`.
+- **Without prompt or flags:** `astra` → launches **`runInteractiveSession({ initialUiMode: "enhanced" })`** when effective UI mode is `"enhanced"`, or **`runWakeup()`** otherwise.
 
 ### Direct Mode Subcommands
 
@@ -312,12 +314,13 @@ Interactive danger-zone command that completely purges all stored configurations
 
 ## 6. Interaction Modes — Deep Dive
 
-### 6.1 Wakeup & Top-Level Mode Selection
+### 6.1 Wakeup, Dual UI & Antigravity-Style Autonomous Goals
 
-**File:** `tui/wakeup.ts`
+**Files:** `tui/wakeup.ts`, `tui/ui-adapter.ts`, `tui/legacy-adapter.ts`, `tui/ui-manager.ts`, `tui/interactive-session.ts`, `tui/enhanced/*`, `tui/commands/registry.ts`, `session/goals.ts`, `session/goal-coordinator.ts`, `session/conversation-memory.ts`
 
-1. Animated breathing banner renders ASCII art using `figlet` (`ANSI Shadow`, fallback `Standard`) alongside a twinkling star field, version (`package.json`), working directory, and active environment details
-2. **Session resume check:** `getResumableSession(cwd)` checks for `status === "interrupted"` sessions (skippable via `__ASTRA_SKIP_AUTO_RESUME__`). On resume, session ID is stored in `globalThis.__ASTRA_RESUME_SESSION__` and `runCliMode()` is called directly.
+1. Animated breathing banner renders ASCII art using `figlet` (`ANSI Shadow`, fallback `Standard`) alongside a twinkling star field, version (`package.json`), working directory, and active environment details. In **`enhanced`** mode, `BannerBridge` (`tui/enhanced/banner-bridge.ts`) reuses the exact glittering-stars generator inside the alternate-screen frame and collapses cleanly upon the user's first prompt.
+2. **Autonomous Goals Checklist, Auto-Clear & Multi-Turn Continuity:** `GoalLifecycleCoordinator` (`session/goal-coordinator.ts`) and `GoalManager` (`session/goals.ts`, migration `v4`) auto-populate scope-aware checklists on task start, advance steps via `manage_goals(action='sync')` or live tool execution hooks, show `[||]` while approval modals are open, hold briefly on completion, and auto-archive completed batches in `memory.db` (resetting the `GOALS` card to a calm idle state with zero progress bars or percentages). `InteractiveSessionMemory` (`session/conversation-memory.ts`) keeps one continuous session ID and an Active Session Working Set across multi-turn prompts, while Ask Mode remains strictly read-only.
+3. **Interactive Dual UI, Virtualized Slash Palette & Reasoning Recovery:** `runInteractiveSession()` supports live hot-switching between **`legacy`** and **`enhanced`** via **`Tab`**, **`F2`**, or **`/ui legacy|enhanced`** while preserving mode, session ID, model info, usage counters, transcript carryover, and goals. `tui/commands/registry.ts` exposes `/ui`, `/goal` (`/goals`, `/goals history`), `/mode`, `/profile`, `/model`, `/think`, `/status`, `/memory`, `/index`, `/session` (`/session new`, `/session resume`), `/diff`, `/config`, `/local`, `/sandbox`, `/setup`, `/clear`, `/help`, and `/exit` inside a scrollable virtualized `/` command palette (`command-palette.ts`), paired with dual-channel reasoning isolation & monotonic `[thinking]` timers (`ai/providers/reasoning-parser.ts`, `tui/enhanced/stream-state.ts`).
 3. Mode selection via `@clack/prompts` `select()`: **CLI** and **Exit** (Telegram remains commented out)
 4. Default action without subcommand: if `[prompt...]` is provided without `--auto`/`--mode`, runs `runAgentMode()` directly; otherwise falls back to `runWakeup()`.
 
@@ -343,12 +346,11 @@ Infinite `while(true)` loop with `@clack/prompts` `select()`:
 1. **Goal input & model preload** — starts `getAgentModel()` asynchronously while prompting "What would you like the agent to do for you?"; awaits preload inside `try/catch` (setting `process.exitCode = 1` on error instead of throwing an uncaught exception)
 2. **Initialization** — `defaultAgentConfig()` with codebase path, 1 MB file size limit, exclude patterns, all tool permissions enabled
 3. **File creation, mutation & UI component hooks** — `approveCreatedFile`, `approveMutation`, and `approveComponentInstall` callbacks approve & apply staged operations cleanly
-4. **Session begin** — `beginSession()` records the goal and transcript user message; loads context summary and hydrates overlay history if resuming
-5. **Agent construction & local scoping** — `ToolLoopAgent` with model from `getAgentModel(sessionEntry.id)`, `stopWhen: stepCountIs(50)`, workspace/`ASTRA.md` instructions (plus `BROWSER_AUTOMATION_INSTRUCTION` and `DOCUMENT_AUTOMATION_INSTRUCTION` when attached). In `"full"` mode, registers all 39 agent tools + 10 document tools + 3 session tools + 3 web tools + 60s timeout-wrapped MCP tools + 26 CDP browser tools. In `"core"` local mode (`resolvedToolProfile === "core"`), `filterToolsForProfile()` narrows the schema to 14 essential coding tools + connected MCP tools, bounds tool outputs (`4,500`–`10,000` chars), caps `ASTRA.md`/resumed session context (`buildCompactContextSummary()`), and enables 10 essential CDP browser tools (`isBrowserAutomationRequest()`), 10 native document tools (`isDocumentRequest()`), or UI tools automatically on demand.
-6. **Agent execution** — wrapped in `withSpinner()`, uses `agent.stream()` via shared `streamAgentResponse()` (suppressing default AI SDK stderr error dumps via `onError: () => {}`, streaming `<think>` reasoning chunks unless `--no-think`, logging `tool-error` parts, and warning clearly on `finishReason === "length"`); `onStepFinish` logs each tool call and warns on repeated identical calls; on error, `promptToRetryAiCall()` displays full `LocalProviderError` hints cleanly.
-7. **Approval flow** — `runApprovalFlow(tracker)` presents pending staged changes
-8. **Apply changes** — `executor.applyApprovedFromTracker()` replays approved actions and appends to global history
-9. **Session end & cleanup (`try/finally`)** — `endSession()` writes a fast local summary, and `finally` guarantees `BrowserService.getInstance().shutdown()`, `McpProxyManager.getInstance().shutdown()`, and `flushSessionStore()` execute cleanly so the CLI exits promptly.
+4. **Session & Autonomous Goals init** — Interactive loops reuse `InteractiveSessionMemory` (`conversation`) and its `activeSessionId` across turns; standalone runs call `beginSession()`. `GoalLifecycleCoordinator` seeds scope-aware active checklists via `onTurnStart()` and emits live updates into the `GOALS` widget (`ui.onGoalsUpdated()`).
+5. **Agent construction & local scoping** — `ToolLoopAgent` with model from `getAgentModel(sessionEntry.id)`, `stopWhen: stepCountIs(50)`, workspace/`ASTRA.md`/Active Working Set instructions (plus `BROWSER_AUTOMATION_INSTRUCTION` and `DOCUMENT_AUTOMATION_INSTRUCTION` when attached). In `"full"` mode, registers all 39 agent tools + 10 document tools + 3 memory tools + `manage_goals` + 3 session tools + 3 web tools + 60s timeout-wrapped MCP tools + 26 CDP browser tools. In `"core"` local mode (`resolvedToolProfile === "core"`), `filterToolsForProfile()` narrows the schema to essential coding/memory/goal tools + connected MCP tools, bounds tool outputs (`4,500`–`10,000` chars), caps `ASTRA.md`/resumed session context (`buildCompactContextSummary()`), and enables 10 essential CDP browser tools (`isBrowserAutomationRequest()`), format-scoped native document tools (`detectRequestedDocumentFormats()`), or UI tools automatically on demand.
+6. **Agent execution & approval pause** — wrapped in `ui.runSpinnerTask()`, streams via shared `streamAgentResponse()` (`IncrementalReasoningSplitter` dual-channel `<think>` isolation, trapped-response rescue, monotonic `[thinking]` timers, `onToolStart`/`onToolResult` advancing the active checklist, `onStepFinish` step telemetry, and clean mid-stream `abortSignal` detection). Modal diff/shell confirmations set `[||]` pause state (`onApprovalPaused(true/false)`) so paused or rejected mutations never falsely complete/clear goals.
+7. **Apply & auto-clear settle** — `executor.applyApprovedFromTracker()` applies approved mutations cleanly; `onTurnComplete()` reconciles outcomes and starts a `.unref()` settle timer (`~1800ms`) that archives all-completed goal batches in SQLite unless interrupted or superseded by a follow-up request.
+8. **Session end & cleanup (`try/finally`)** — Interactive mode records turn artifacts into `InteractiveSessionMemory`; standalone runs call `endSession()`. `finally` guarantees `BrowserService.getInstance().shutdown()`, `McpProxyManager.getInstance().shutdown()`, and `flushSessionStore()` execute cleanly so the CLI exits promptly.
 
 ### 6.4 Ask Mode
 
@@ -392,10 +394,11 @@ Read-only Q&A interface.
 1. **`ToolExecutor`** (`modes/agent/tool-executor.ts`) — Core execution engine with dual text (`overlay`) and binary (`binaryOverlay`) in-memory staging plus `shell-policy.ts` enforcement.
 2. **`createAgentTools()`** (`modes/agent/agent-tools.ts`) — Wraps `ToolExecutor`, UI, and MCP helpers as 39 Vercel AI SDK `tool()` entries with Zod schemas.
 3. **`createDocumentTools()` / `createReadOnlyDocumentTools()`** (`modes/agent/document-tools.ts`) — 10 compact tools (`inspect_document`, `read_document`, `create_*` / `edit_*` for `.docx`/`.xlsx`/`.pptx`/`.pdf`) with lazy dynamic imports to `core/documents/`.
-4. **`createWebTools()`** (`modes/plan/web-tools.ts`) — Firecrawl web tools with DuckDuckGo search and direct `fetch()` crawl fallbacks.
-5. **`createSessionTools()`** (`session/session-tools.ts`) — 3 session management tools injected into every agent.
-6. **`createNativeBrowserTools()`** (`modes/agent/browser-tools.ts`) — 26 Bun-native CDP browser automation tools.
-7. **`McpProxyManager`** (`modes/mcp/manager.ts`) — Async `@ai-sdk/mcp` v2 stdio MCP client and server proxy manager.
+4. **`createMemoryTools()` & `createGoalTools()`** (`modes/agent/memory-tools.ts`, `modes/agent/goal-tools.ts`) — Expose secret-hardened `search_workspace`/`recall_memory`/`save_memory` plus declarative Antigravity-style `manage_goals` (`sync`) checklists for writable modes (omitted in Ask Mode and read-only multi-agent roles).
+5. **`createWebTools()`** (`modes/plan/web-tools.ts`) — Firecrawl web tools with DuckDuckGo search and direct `fetch()` crawl fallbacks.
+6. **`createSessionTools()`** (`session/session-tools.ts`) — 3 session management tools injected into every agent.
+7. **`createNativeBrowserTools()`** (`modes/agent/browser-tools.ts`) — 26 Bun-native CDP browser automation tools.
+8. **`McpProxyManager`** (`modes/mcp/manager.ts`) — Async `@ai-sdk/mcp` v2 stdio MCP client and server proxy manager.
 
 ### Complete Tool List
 
@@ -434,6 +437,7 @@ Read-only Q&A interface.
 | `search_workspace` | Search indexed code & document chunks via Hybrid FTS5 BM25 + CPU vector RRF | ❌ |
 | `recall_memory` | Recall durable `user_memories` and related historical sessions | ❌ |
 | `save_memory` | Save durable user preference, constraint, workflow, or architecture note (secret-filtered; omitted in Ask Mode & read-only roles) | 💾 Memory DB |
+| `manage_goals` | Sync or update active durable SQLite checklist (`sync`, `set_plan`, `add`, `start`, `complete`, `block`, `list`; auto-clears after completion; omitted in Ask Mode) | 💾 Goals DB |
 | `git_status` | `git status --short` | ❌ |
 | `git_diff` | `git diff` (optionally staged) | ❌ |
 | `git_log` | `git log --oneline` | ❌ |
@@ -618,13 +622,13 @@ interface ActionLog {
 
 ## 10. Session Management, Memory & Hybrid RAG
 
-### SQLite WAL Storage (`session/db.ts`, `session/store.ts`)
+### SQLite WAL Storage (`session/db.ts`, `session/store.ts`, `session/conversation-memory.ts`)
 
-Sessions, session action logs, indexed workspace chunks, and distilled user memories live in a unified `bun:sqlite` WAL-mode database at `<configDir>/memory.db` (resolved dynamically via `getConfigDir()` / `ASTRA_CONFIG_DIR`). On first open, Astra automatically imports any existing legacy `~/.astra/sessions/index.json`, `<id>.json`, and `~/.astra/history/actions.jsonl` records non-destructively once (leaving legacy JSON files untouched as backups) and enforces no 100-session eviction cap. `sessions_fts` (`porter unicode61`) powers ranked keyword search with SQL filtering.
+Sessions, multi-turn conversation records (`session_turns`), Active Session Working Set (`working_state_json`), active & archived checklist batches (`session_goals`, `session_goal_steps`, migrations `v2`/`v4`), session action logs, indexed workspace chunks, and distilled user memories live in a unified `bun:sqlite` WAL-mode database at `<configDir>/memory.db` (resolved dynamically via `getConfigDir()` / `ASTRA_CONFIG_DIR`). `InteractiveSessionMemory` preserves one continuous `activeSessionId` across multi-turn prompts and tracks recent workspace artifacts so follow-ups resolve cleanly across turns and UI switches. On first open, Astra automatically imports any existing legacy `~/.astra/sessions/index.json`, `<id>.json`, and `~/.astra/history/actions.jsonl` records non-destructively once (leaving legacy JSON files untouched as backups) and enforces no 100-session eviction cap. `sessions_fts` (`porter unicode61`) powers ranked keyword search with SQL filtering.
 
 ### 3-Tier Token-Budget Context Pipeline (`session/context-builder.ts`)
 
-1. **Tier 1 (`buildSessionStartupContext`)** — Packs `ASTRA.md` project instructions first, top pinned durable `user_memories` (capped to `memory.maxPromptTokens`, default `350` tokens), and resumed session transcript context proportionally.
+1. **Tier 1 (`buildSessionStartupContext`)** — Packs `ASTRA.md` project instructions first, bounded active unarchived checklist (`formatGoalsContextBlock()`, omitted automatically when idle/auto-cleared), Active Session Working Set (`recentArtifacts`), top pinned durable `user_memories` (capped to `memory.maxPromptTokens`, default `350` tokens), and resumed session transcript context proportionally.
 2. **Tier 2 (`compactConversationWindow`)** — Preserves the system prompt and recent conversation turns verbatim while compacting older turns into a single `<session_working_state>` recap without splitting AI SDK tool-call/result pairs.
 3. **Tier 3 (`buildRetrievalHint`)** — Appends concise guidance encouraging `search_workspace` and `recall_memory` before broad manual scans.
 
@@ -859,7 +863,8 @@ astrabot/
 │       ├── openrouter.ts           # OpenRouter adapter
 │       ├── sandbox.ts              # Sandbox adapter + fallback
 │       ├── registry.ts             # 5-tier precedence resolver & model cache
-│       └── *.test.ts               # Adapter, discovery & registry tests
+│       ├── reasoning-parser.ts     # Dual-channel <think> splitter & fail-safe recovery
+│       └── *.test.ts               # Adapter, discovery, reasoning & registry tests
 │
 ├── core/                           # Core utilities & pure-JS document engines
 │   ├── logger.ts                   # Centralised error logger
@@ -893,7 +898,29 @@ astrabot/
 │       ├── error-classifier.ts     # Error classification
 │       └── error-classifier.test.ts
 │
-├── tui/                            # Terminal UI
+├── tui/                            # Terminal UI (Dual legacy + enhanced differential TUI)
+│   ├── ui-adapter.ts               # UiAdapter port & ModeExecutionOptions contracts
+│   ├── legacy-adapter.ts           # LegacyUiAdapter delegating to spinner/approval prompts
+│   ├── ui-manager.ts               # Non-TTY fallback, Enhanced factory & live switchUi()
+│   ├── ui-adapter.test.ts          # Adapter carryover & switch lifecycle tests
+│   ├── interactive-session.ts      # Live legacy <-> enhanced interactive session coordinator
+│   ├── commands/
+│   │   ├── registry.ts             # Unified slash command engine (/ui, /goal, /mode, ...)
+│   │   └── registry.test.ts        # Slash command execution tests
+│   ├── enhanced/
+│   │   ├── text-utils.ts           # ANSI/CJK width, truncation, wrapping & strict ASCII boxes
+│   │   ├── renderer.ts             # Alternate screen & Synchronized Output diff painter
+│   │   ├── banner-bridge.ts        # Reuses wakeup.ts glittering-stars banner cleanly
+│   │   ├── goals-widget.ts         # Progress-bar-free GOALS card, [||] pause & overflow windowing
+│   │   ├── command-palette.ts      # Virtualized scrollable `/` palette & ASCII scrollbar
+│   │   ├── stream-state.ts         # Monotonic elapsed thinking timers
+│   │   ├── layout.ts               # Minimal Focus Rail, stream pane & anchored dock compositor
+│   │   ├── modal.ts                # In-TUI shell approval & diff review modals
+│   │   ├── key-parser.ts           # Raw-mode key, bracketed-paste & SGR mouse parser
+│   │   ├── input-box.ts            # Multi-line prompt buffer, history & / palette focus
+│   │   ├── enhanced-adapter.ts     # UiAdapter implementation driving Enhanced state & modals
+│   │   ├── session-shell.ts        # Anchored interactive REPL + Esc/Ctrl+C interrupt loop
+│   │   └── *.test.ts               # Widget, palette, timer, renderer & E2E session tests
 │   ├── terminal-md.ts              # Markdown-to-terminal rendering
 │   ├── spinner.ts                  # ANSI-safe streaming spinner
 │   ├── spinner.test.ts             # Spinner & ANSI truncation tests
@@ -913,6 +940,7 @@ astrabot/
 │   │   ├── agent-tools.ts          # 39 Vercel AI SDK tools
 │   │   ├── document-tools.ts       # 10 lazy-imported Office/PDF AI SDK tools
 │   │   ├── memory-tools.ts         # Compact search_workspace, recall_memory & save_memory tools
+│   │   ├── goal-tools.ts           # Compact manage_goals SQLite tool
 │   │   ├── shell-policy.ts         # Fail-closed shell command classifier & precedence
 │   │   ├── cdp-browser.ts          # Bun-native WebSocket CDP driver (CdpConnection, CdpPage, CdpLocator)
 │   │   ├── browser-service.ts      # Chromium/Chrome/Edge CDP browser lifecycle manager
@@ -945,7 +973,10 @@ astrabot/
 │
 ├── session/                        # Session management & SQLite WAL engine
 │   ├── index.ts                    # Re-exports
-│   ├── db.ts                       # bun:sqlite WAL connection pool, FTS5 schemas & legacy migration
+│   ├── db.ts                       # bun:sqlite WAL connection pool, FTS5 & v1-v4 schemas
+│   ├── goals.ts                    # Declarative GoalManager, syncChecklist & archive lifecycle
+│   ├── goal-coordinator.ts         # Scope-aware autonomous goals, tool & modal pause hooks
+│   ├── conversation-memory.ts      # Multi-turn session memory & Active Session Working Set
 │   ├── store.ts                    # SQLite-backed session store & FTS5 search
 │   ├── runtime-flags.ts            # Typed auto-resume flag helpers
 │   ├── context-builder.ts          # 3-tier token-budget startup & window compaction pipeline
@@ -1045,6 +1076,7 @@ astrabot/
 - [x] ~~Native Office & PDF document tools~~ — `.docx`, `.xlsx`, `.pptx`, `.pdf` create/inspect/read/surgical-edit with binary staging overlay
 - [x] ~~Model Context Protocol (MCP) integration~~ — implemented in v0.1.7 (v2 client & 60s timeout)
 - [x] ~~Workspace context (`ASTRA.md`)~~ — implemented in v0.1.7
+- [x] ~~Dual `legacy` / `enhanced` terminal UI & Antigravity-style autonomous goals checklist~~ — differential renderer, scrollable `/` palette, multi-turn `InteractiveSessionMemory`, `GoalLifecycleCoordinator` auto-populate/auto-clear, and monotonic `[thinking]` timers
 - [ ] Telegram mode
 - [ ] Undo/redo support via action log replay
 - [ ] Configurable tool allowlists per mode

@@ -1,17 +1,28 @@
 import { getPinnedMemories, type UserMemoryRecord } from "../core/memory/memory-manager.ts";
+import { loadWorkingSetBlockFromDb } from "./conversation-memory.ts";
+import { formatGoalsContextBlock, goalManager, type GoalSnapshot } from "./goals.ts";
 import { buildContextSummary } from "./session-context.ts";
 import type { SessionEntry } from "./store.ts";
 
 const CHARS_PER_TOKEN = 4;
 
 export interface SessionStartupContextOptions {
+  sessionId?: string;
   workspacePath: string;
   projectContext?: string | null;
   resumedSession?: SessionEntry | null;
-  /** Maximum total token budget across Tier 1 blocks (ASTRA.md + user_memories + session handoff). */
+  /** Optional Active Session Working Set block injected into Tier 1. */
+  workingSetBlock?: string | null;
+  /** Hard token budget dedicated to the active working set block. */
+  workingSetBudgetTokens?: number;
+  /** Maximum total token budget across Tier 1 blocks (ASTRA.md + goals + working set + user_memories + session handoff). */
   tokenBudget?: number;
+  /** Hard token budget dedicated to durable persistent session goals. */
+  goalBudgetTokens?: number;
   /** Hard token budget dedicated to pinned durable memories. */
   memoryBudgetTokens?: number;
+  /** Override for deterministic testing or disabling goal injection. */
+  includeGoals?: boolean;
   /** Override for deterministic testing or disabling memory injection. */
   includeMemories?: boolean;
 }
@@ -62,11 +73,13 @@ function formatMemoryBlock(memories: UserMemoryRecord[], budgetTokens: number): 
 /**
  * Tier 1: Assemble fixed-budget startup prompt context cleanly:
  *   Priority 1: `ASTRA.md` project instructions
- *   Priority 2: Top pinned `user_memories` (default ~350 tokens max)
- *   Priority 3: Previous/resumed session handoff window
+ *   Priority 2: Persistent session goals from SQLite (`<= 250` tokens max)
+ *   Priority 3: Top pinned `user_memories` (default ~350 tokens max)
+ *   Priority 4: Previous/resumed session handoff window
  */
 export function buildSessionStartupContext(options: SessionStartupContextOptions): string {
   const totalBudget = Math.max(200, options.tokenBudget ?? 2000);
+  const goalBudget = Math.min(options.goalBudgetTokens ?? 250, Math.floor(totalBudget * 0.3));
   const memoryBudget = Math.min(options.memoryBudgetTokens ?? 350, Math.floor(totalBudget * 0.35));
 
   const sections: string[] = [];
@@ -77,6 +90,37 @@ export function buildSessionStartupContext(options: SessionStartupContextOptions
     const trimmedProject = clipToTokens(options.projectContext.trim(), projectCap);
     sections.push(trimmedProject);
     remainingTokens = Math.max(0, remainingTokens - estimateStringTokens(trimmedProject));
+  }
+
+  if (options.includeGoals !== false && options.sessionId && remainingTokens >= 40) {
+    let snap: GoalSnapshot | null = null;
+    try {
+      snap = goalManager.listActiveGoals(options.sessionId);
+    } catch {
+      snap = null;
+    }
+    if (snap && snap.goals.length > 0) {
+      const goalsBlock = formatGoalsContextBlock(snap, Math.min(goalBudget, remainingTokens));
+      if (goalsBlock) {
+        sections.push(goalsBlock);
+        remainingTokens = Math.max(0, remainingTokens - estimateStringTokens(goalsBlock));
+      }
+    }
+  }
+
+  const workingSetBudget = Math.min(options.workingSetBudgetTokens ?? 150, remainingTokens);
+  if (workingSetBudget >= 40) {
+    const rawWorkingSet =
+      options.workingSetBlock !== undefined
+        ? options.workingSetBlock
+        : options.sessionId
+          ? loadWorkingSetBlockFromDb(options.sessionId, workingSetBudget)
+          : "";
+    if (rawWorkingSet && rawWorkingSet.trim()) {
+      const trimmedWs = clipToTokens(rawWorkingSet.trim(), workingSetBudget);
+      sections.push(trimmedWs);
+      remainingTokens = Math.max(0, remainingTokens - estimateStringTokens(trimmedWs));
+    }
   }
 
   if (options.includeMemories !== false && remainingTokens >= 60) {

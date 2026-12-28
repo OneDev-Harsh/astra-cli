@@ -2,6 +2,8 @@
 
 import { Command } from "commander";
 import { runWakeup, printBanner } from "./tui/wakeup";
+import { ensureEnhancedUiFactoryRegistered, runInteractiveSession } from "./tui/interactive-session.ts";
+import { resolveEffectiveUiMode, shutdownUi } from "./tui/ui-manager.ts";
 import { runSetup } from "./modes/setup";
 import pkg from "./package.json" with { type: "json" };
 import fs from "fs";
@@ -30,7 +32,17 @@ import {
   testLocalConnection,
   type ModelOverride,
 } from "./ai";
-import { getConfig, PROVIDER_TYPES, SHELL_POLICY_MODES, TOOL_PROFILES, type ProviderType, type ToolProfile } from "./config/index.ts";
+import {
+  getConfig,
+  parseUiMode,
+  PROVIDER_TYPES,
+  SHELL_POLICY_MODES,
+  setRuntimeUiModeOverride,
+  TOOL_PROFILES,
+  UI_MODES,
+  type ProviderType,
+  type ToolProfile,
+} from "./config/index.ts";
 import { withSpinner } from "./tui/spinner";
 import { registerProcessErrorHandlers } from "./core/logger";
 import { runAgentMode } from "./modes/agent/orchestrator";
@@ -91,7 +103,8 @@ program
   .option("--base-url <url>", "Override local OpenAI-compatible server base URL")
   .option("--no-think", "Disable thinking/reasoning output on local models for this run")
   .option("--tool-profile <profile>", "Tool set profile: auto, full, or core")
-  .option("--shell-policy <policy>", "Shell execution policy: ask, allow-readonly, or allow-all");
+  .option("--shell-policy <policy>", "Shell execution policy: ask, allow-readonly, or allow-all")
+  .option("--ui <mode>", `Terminal UI mode: ${UI_MODES.join(", ")}`);
 
 program.hook("preAction", () => {
   const opts = program.opts<{
@@ -102,6 +115,7 @@ program.hook("preAction", () => {
     think?: boolean;
     toolProfile?: string;
     shellPolicy?: string;
+    ui?: string;
   }>();
 
   const overrides: ModelOverride = {};
@@ -139,6 +153,19 @@ program.hook("preAction", () => {
     }
   } else {
     setRuntimeShellPolicy(undefined);
+  }
+
+  if (opts.ui) {
+    try {
+      setRuntimeUiModeOverride(parseUiMode(opts.ui));
+    } catch {
+      console.error(
+        chalk.red(`\n  ✗ Unknown UI mode "${opts.ui}". Use: ${UI_MODES.join(", ")}.\n`),
+      );
+      process.exit(1);
+    }
+  } else {
+    setRuntimeUiModeOverride(undefined);
   }
 });
 
@@ -653,6 +680,11 @@ program
       await runAgentMode(combinedGoal);
       return;
     }
+    const uiPref = resolveEffectiveUiMode();
+    if (uiPref.mode === "enhanced") {
+      await runInteractiveSession({ initialUiMode: "enhanced" });
+      return;
+    }
     await runWakeup();
   });
 
@@ -700,6 +732,11 @@ program
   .command("wakeup")
   .description("Show the banner and pick interaction mode")
   .action(async () => {
+    const uiPref = resolveEffectiveUiMode();
+    if (uiPref.mode === "enhanced") {
+      await runInteractiveSession({ initialUiMode: "enhanced" });
+      return;
+    }
     await runWakeup();
   });
 
@@ -880,6 +917,13 @@ program
     }
   });
 
-await program.parseAsync(process.argv);
+ensureEnhancedUiFactoryRegistered();
+
+try {
+  await program.parseAsync(process.argv);
+} finally {
+  await shutdownUi();
+  closeAllMemoryDbs();
+}
 
 export const ASTRA_VERSION = pkg.version;

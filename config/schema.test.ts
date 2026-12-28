@@ -104,6 +104,29 @@ describe("validateConfig", () => {
 
     expect(issues.some((i) => i.includes("safety.shellPolicy"))).toBe(true);
     expect(validateConfig({ safety: { shellPolicy: "allow-readonly" } })).toEqual([]);
+    expect(validateConfig({
+      ui: {
+        mode: "enhanced",
+        density: "compact",
+        banner: { show: true, align: "left", glitter: true, collapseOnFirstPrompt: true },
+        sidebar: { enabled: true, position: "right", widthPercent: 30, minTerminalCols: 100 },
+        widgets: { goals: true, context: true, activity: true, metrics: false },
+        stream: { showThinking: "collapsed", showToolOutput: "summary", timestamps: false },
+      },
+    })).toEqual([]);
+    const uiBad = validateConfig({
+      ui: {
+        mode: "fancy" as unknown as "enhanced",
+        density: "ultra" as unknown as "compact",
+        sidebar: { widthPercent: 80, minTerminalCols: 20 },
+        stream: { showThinking: "loud" as unknown as "collapsed" },
+      },
+    });
+    expect(uiBad.some((i) => i.includes("ui.mode"))).toBe(true);
+    expect(uiBad.some((i) => i.includes("ui.density"))).toBe(true);
+    expect(uiBad.some((i) => i.includes("ui.sidebar.widthPercent"))).toBe(true);
+    expect(uiBad.some((i) => i.includes("ui.sidebar.minTerminalCols"))).toBe(true);
+    expect(uiBad.some((i) => i.includes("ui.stream.showThinking"))).toBe(true);
     expect(issues.some((i) => i.includes('"provider"'))).toBe(true);
     expect(issues.some((i) => i.includes("local.thinking"))).toBe(true);
     expect(issues.some((i) => i.includes("local.toolProfile"))).toBe(true);

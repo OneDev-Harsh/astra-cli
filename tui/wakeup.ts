@@ -6,6 +6,7 @@ import { runCliMode } from "../modes/cli";
 import { getResumableSession, formatSessionLine } from "../session";
 import { setPendingResumeSessionId, setSkipAutoResumeFlag } from "../session/runtime-flags";
 import { withSpinner } from "./spinner"; // Custom high-fidelity spinner
+import { getUiAdapter } from "./ui-manager";
 import pkg from "../package.json" with { type: "json" };
 
 const BANNER_FONT = "ANSI Shadow";
@@ -81,8 +82,19 @@ function buildStarSidebar(stars: Star[], lineCount: number, time: number): strin
 }
 
 let _starField: Star[] | null = null;
+let _cachedBannerAscii: string | null = null;
 
-function getActiveProviderSummary(): string {
+export function generateBannerAsciiSync(): string {
+    if (_cachedBannerAscii !== null) return _cachedBannerAscii;
+    try {
+        _cachedBannerAscii = figlet.textSync("astra", { font: BANNER_FONT });
+    } catch {
+        _cachedBannerAscii = figlet.textSync("astra", { font: "Standard" });
+    }
+    return _cachedBannerAscii;
+}
+
+export function getActiveProviderSummary(): string {
     const resolved = resolveProviderConfigSafe();
     if (!resolved) return "Not configured (run: astra setup)";
 
@@ -109,22 +121,23 @@ function getActiveProviderSummary(): string {
 }
 
 /**
- * Prints the banner with clean typographic metadata grids mirroring Claude's desktop layout.
+ * Pure line-array generator for Astra's glittering-stars startup banner,
+ * shared cleanly by both `legacy` wakeup and `enhanced` welcome screen.
  */
-function drawBanner(ascii: string, phase: number, time: number): void {
+export function renderGlitterBannerFrame(
+    ascii: string,
+    phase: number,
+    time: number,
+    options?: { align?: "left" | "center"; viewportCols?: number },
+): string[] {
     const color = lerpHex("#2e1f5e", "#a78bfa", phase);
     const lines = ascii.split("\n").filter((l) => l.trim().length > 0);
 
-    if (!_starField) _starField = buildStarField(lines.length);
+    if (!_starField || _starField.length === 0) _starField = buildStarField(Math.max(1, lines.length));
     const sidebar = buildStarSidebar(_starField, lines.length, time);
 
-    console.clear();
-    console.log(); // Generous top padding
-    
-    lines.forEach((line, i) => {
-        console.log(`  ${chalk.bold.hex(color)(line)}  ${sidebar[i]}`);
-    });
-
+    const out: string[] = [];
+    const rawArtLines = lines.map((line, i) => `${chalk.bold.hex(color)(line)}  ${sidebar[i] ?? ""}`);
     const providerSummary = getActiveProviderSummary();
     const lineText = `Version ${pkg.version} │ ● ${providerSummary}`;
     const maxInner = 56;
@@ -136,11 +149,44 @@ function drawBanner(ascii: string, phase: number, time: number): void {
             ? C.dim(clipped)
             : `${C.dim(clipped.slice(0, dotIdx))}${chalk.hex("#34d399")("●")}${C.dim(clipped.slice(dotIdx + 1))}`;
 
-    // Claude UX refinement: Structured, framed sub-metadata block
-    console.log(`\n  ${C.border("┌────────────────────────────────────────────────────────────┐")}`);
-    console.log(`  ${C.border("│")}  ${C.brand("ASTRA")} ${C.dim("•")} ${C.text("AI-Native Development Environment")}                 ${C.border("│")}`);
-    console.log(`  ${C.border("│")}  ${rendered}${pad}  ${C.border("│")}`);
-    console.log(`  ${C.border("└────────────────────────────────────────────────────────────┘")}\n`);
+    const cardLines = [
+        `${C.border("┌────────────────────────────────────────────────────────────┐")}`,
+        `${C.border("│")}  ${C.brand("ASTRA")} ${C.dim("•")} ${C.text("AI-Native Development Environment")}                 ${C.border("│")}`,
+        `${C.border("│")}  ${rendered}${pad}  ${C.border("│")}`,
+        `${C.border("└────────────────────────────────────────────────────────────┘")}`,
+    ];
+
+    const alignLine = (plainWidthEstimate: number, raw: string): string => {
+        if (options?.align === "center" && options.viewportCols && options.viewportCols > plainWidthEstimate + 4) {
+            const leftPad = Math.floor((options.viewportCols - plainWidthEstimate) / 2);
+            return `${" ".repeat(Math.max(0, leftPad))}${raw}`;
+        }
+        return `  ${raw}`;
+    };
+
+    // Approximate art width using raw line length + 44 star sidebar chars
+    const maxArtCols = Math.max(...lines.map((l) => l.length + 44), 62);
+    for (let i = 0; i < rawArtLines.length; i++) {
+        out.push(alignLine((lines[i]?.length ?? 0) + 44, rawArtLines[i] ?? ""));
+    }
+    out.push("");
+    for (const card of cardLines) {
+        out.push(alignLine(Math.min(62, maxArtCols), card));
+    }
+    return out;
+}
+
+/**
+ * Prints the banner with clean typographic metadata grids mirroring Claude's desktop layout.
+ */
+function drawBanner(ascii: string, phase: number, time: number): void {
+    const frameLines = renderGlitterBannerFrame(ascii, phase, time);
+    console.clear();
+    console.log();
+    for (const line of frameLines) {
+        console.log(line);
+    }
+    console.log();
 }
 
 export async function printBanner(ascii: string): Promise<void> {
@@ -218,7 +264,12 @@ export async function runWakeup() {
                 setSkipAutoResumeFlag(false);
                 setPendingResumeSessionId(recent.id);
                 console.log(`\n  ${C.dim("› Re-attaching to execution context...")}\n`);
-                await runCliMode();
+                const outcome = await runCliMode();
+                if (outcome === "switch-enhanced") {
+                    const { runInteractiveSession } = await import("./interactive-session.ts");
+                    await runInteractiveSession({ initialUiMode: "enhanced", carryover: getUiAdapter().getCarryover() });
+                    return;
+                }
                 continue;
             }
             setPendingResumeSessionId(undefined);
@@ -231,6 +282,7 @@ export async function runWakeup() {
             message: "Select an execution mode to proceed:",
             options: [
                 { value: "cli", label: "Interactive CLI Mode", hint: "Full workspace context" },
+                { value: "enhanced", label: "Enhanced TUI Mode", hint: "Anchored command box + live goals rail" },
                 { value: "exit", label: "Exit Application", hint: "Safely teardown session" }
             ]
         });
@@ -240,9 +292,20 @@ export async function runWakeup() {
             return;
         }
 
+        if (mode === "enhanced") {
+            const { runInteractiveSession } = await import("./interactive-session.ts");
+            await runInteractiveSession({ initialUiMode: "enhanced", carryover: getUiAdapter().getCarryover() });
+            return;
+        }
+
         if (mode === "cli") {
             console.log(`\n  ${C.dim("› Booting runtime terminal...")}\n`);
-            await runCliMode();
+            const outcome = await runCliMode();
+            if (outcome === "switch-enhanced") {
+                const { runInteractiveSession } = await import("./interactive-session.ts");
+                await runInteractiveSession({ initialUiMode: "enhanced", carryover: getUiAdapter().getCarryover() });
+                return;
+            }
             continue;
         }
     }

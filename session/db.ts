@@ -197,6 +197,90 @@ function runMigrationV1(db: Database): void {
   `);
 }
 
+function runMigrationV2(db: Database): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS session_goals (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      workspace_root TEXT NOT NULL,
+      title TEXT NOT NULL,
+      details TEXT,
+      status TEXT NOT NULL DEFAULT 'pending'
+        CHECK(status IN ('pending', 'active', 'completed', 'blocked', 'cancelled')),
+      order_index INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      completed_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS session_goal_steps (
+      id TEXT PRIMARY KEY,
+      goal_id TEXT NOT NULL REFERENCES session_goals(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending'
+        CHECK(status IN ('pending', 'active', 'completed', 'blocked', 'cancelled')),
+      order_index INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      completed_at TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_session_goals_session
+      ON session_goals(session_id, order_index ASC, created_at ASC);
+    CREATE INDEX IF NOT EXISTS idx_session_goals_workspace
+      ON session_goals(workspace_root, status, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_session_goal_steps_goal
+      ON session_goal_steps(goal_id, order_index ASC);
+  `);
+}
+
+function addColumnIfMissing(
+  db: Database,
+  table: string,
+  column: string,
+  definitionSql: string,
+): void {
+  const cols = db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all();
+  if (!cols.some((c) => c.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definitionSql}`);
+  }
+}
+
+function runMigrationV3(db: Database): void {
+  addColumnIfMissing(db, "sessions", "working_state_json", "TEXT NOT NULL DEFAULT '{}'");
+  addColumnIfMissing(db, "session_goals", "source", "TEXT NOT NULL DEFAULT 'user'");
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS session_turns (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+      turn_number INTEGER NOT NULL,
+      mode TEXT NOT NULL,
+      user_prompt TEXT NOT NULL,
+      artifact_trace TEXT NOT NULL DEFAULT '',
+      assistant_response TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_session_turns_session
+      ON session_turns(session_id, turn_number ASC);
+  `);
+}
+
+function runMigrationV4(db: Database): void {
+  addColumnIfMissing(db, "session_goals", "source", "TEXT NOT NULL DEFAULT 'auto'");
+  addColumnIfMissing(db, "session_goals", "batch_id", "TEXT");
+  addColumnIfMissing(db, "session_goals", "archived_at", "TEXT");
+  addColumnIfMissing(db, "session_goals", "is_paused", "INTEGER NOT NULL DEFAULT 0");
+
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_session_goals_active
+      ON session_goals(session_id, archived_at, order_index ASC, created_at ASC);
+    CREATE INDEX IF NOT EXISTS idx_session_goals_batch
+      ON session_goals(session_id, batch_id, archived_at);
+  `);
+}
+
 function ensureSchema(db: Database): void {
   const row = db
     .query<{ name: string }, []>(
@@ -216,6 +300,36 @@ function ensureSchema(db: Database): void {
     const tx = db.transaction(() => {
       runMigrationV1(db);
       db.query(`INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?)`).run(
+        new Date().toISOString(),
+      );
+    });
+    tx();
+  }
+
+  if (currentVersion < 2) {
+    const tx = db.transaction(() => {
+      runMigrationV2(db);
+      db.query(`INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (2, ?)`).run(
+        new Date().toISOString(),
+      );
+    });
+    tx();
+  }
+
+  if (currentVersion < 3) {
+    const tx = db.transaction(() => {
+      runMigrationV3(db);
+      db.query(`INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (3, ?)`).run(
+        new Date().toISOString(),
+      );
+    });
+    tx();
+  }
+
+  if (currentVersion < 4) {
+    const tx = db.transaction(() => {
+      runMigrationV4(db);
+      db.query(`INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (4, ?)`).run(
         new Date().toISOString(),
       );
     });

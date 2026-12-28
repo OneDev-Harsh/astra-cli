@@ -122,6 +122,7 @@ export class WorkflowBuilder {
         "search_workspace",
         "recall_memory",
         "save_memory",
+        "manage_goals",
       ],
     });
   }

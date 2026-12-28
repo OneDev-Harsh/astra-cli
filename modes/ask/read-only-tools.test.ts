@@ -85,6 +85,7 @@ describe("modes/ask read-only tool allowlist", () => {
       "create_pdf_doc",
       "edit_pdf_doc",
       "save_memory",
+      "manage_goals",
     ];
     for (const blocked of forbiddenTools) {
       expect(names.has(blocked)).toBe(false);
