@@ -2,7 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { wrapModelForStructuredOutput, type ResolvedProviderConfig } from "../ai/index.ts";
 import { cleanLocalJsonOutput } from "../ai/providers/local-openai.ts";
 import { getFastPathIntent } from "./auto.ts";
-import { isBrowserAutomationRequest } from "./stream-helpers.ts";
+import {
+  detectRequestedDocumentFormats,
+  isBrowserAutomationRequest,
+} from "./stream-helpers.ts";
 
 describe("modes/auto routing and local planner JSON extraction", () => {
   test("isBrowserAutomationRequest detects live browser prompts without matching source filenames", () => {
@@ -13,6 +16,15 @@ describe("modes/auto routing and local planner JSON extraction", () => {
     expect(isBrowserAutomationRequest("explain modes/agent/browser-tools.ts")).toBe(false);
     expect(isBrowserAutomationRequest("fix a race condition in cdp-browser.ts")).toBe(false);
     expect(isBrowserAutomationRequest("how does authentication middleware work?")).toBe(false);
+  });
+
+  test("detectRequestedDocumentFormats isolates requested formats and ignores source filenames", () => {
+    expect([...detectRequestedDocumentFormats("create a docx report")]).toEqual(["docx"]);
+    expect(detectRequestedDocumentFormats("summarize budget.xlsx and export to pdf")).toEqual(
+      new Set(["xlsx", "pdf"]),
+    );
+    expect(detectRequestedDocumentFormats("refactor docx-engine.ts").size).toBe(0);
+    expect(detectRequestedDocumentFormats("fix pdf-engine.ts bug").size).toBe(0);
   });
 
   test("getFastPathIntent routes browser action questions to agent and conceptual questions to ask", () => {

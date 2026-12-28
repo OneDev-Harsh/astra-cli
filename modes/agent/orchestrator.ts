@@ -17,6 +17,8 @@ import type { SpinnerContext, LanguageModelUsage } from "../../tui/spinner";
 import {
     BROWSER_AUTOMATION_INSTRUCTION,
     buildCompactContextSummary,
+    createToolCallRepairHandler,
+    detectRequestedDocumentFormats,
     filterToolsForProfile,
     getLocalToolProfileNotice,
     isBrowserAutomationRequest,
@@ -351,6 +353,7 @@ export async function runAgentMode(preCapturedGoal?: string) {
         const isUiOrSiteRequest = /build.*(site|page|dashboard|interface|app|ui|frontend|view|screen)|create.*(landing|component|layout)/i.test(goal);
         const isBrowserRequest = isBrowserAutomationRequest(goal);
         const isDocRequest = isDocumentRequest(goal);
+        const requestedDocFormats = isDocRequest ? detectRequestedDocumentFormats(goal) : new Set<never>();
         const includeBrowserTools =
             (resolvedConfig?.resolvedToolProfile ?? "full") === "full" || isBrowserRequest;
         const includeDocTools =
@@ -359,6 +362,7 @@ export async function runAgentMode(preCapturedGoal?: string) {
         const profileNotice = getLocalToolProfileNotice(resolvedConfig, {
             browserToolsEnabled: isBrowserRequest && (resolvedConfig?.resolvedToolProfile ?? "full") === "core",
             documentToolsEnabled: isDocRequest && (resolvedConfig?.resolvedToolProfile ?? "full") === "core",
+            documentFormats: requestedDocFormats,
         });
 
         const wrappedMcpTools = wrapToolsWithTimeout(dynamicMcpTools, 60_000);
@@ -375,6 +379,7 @@ export async function runAgentMode(preCapturedGoal?: string) {
             isUiRequest: isUiOrSiteRequest,
             isBrowserRequest,
             isDocumentRequest: isDocRequest,
+            documentFormats: requestedDocFormats,
             dynamicMcpNames: Object.keys(wrappedMcpTools),
         });
 
@@ -411,6 +416,7 @@ export async function runAgentMode(preCapturedGoal?: string) {
             stopWhen: stepCountIs(50),
             instructions,
             tools,
+            experimental_repairToolCall: createToolCallRepairHandler(),
         });
 
         let resultText = "";

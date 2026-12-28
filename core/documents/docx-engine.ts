@@ -41,15 +41,19 @@ interface ExtractedTable {
 type DocxBodyElement = ExtractedParagraph | ExtractedTable;
 
 function stripTagsAndDecode(xmlFragment: string): string {
-  // Turn <w:tab/> into tab and <w:br/> into newline before extracting text runs
-  const withBreaks = xmlFragment
-    .replace(/<w:tab(?:\s[^>]*)?\/>/g, "\t")
-    .replace(/<w:br(?:\s[^>]*)?\/>/g, "\n");
+  // Preserve <w:tab/> and <w:br/> separators inline alongside <w:t> runs
+  const tokenRe =
+    /<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>|<w:br(?:\s[^>]*)?\/>|<w:tab(?:\s[^>]*)?\/>/g;
   const pieces: string[] = [];
-  const tRe = /<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>/g;
   let m: RegExpExecArray | null;
-  while ((m = tRe.exec(withBreaks)) !== null) {
-    pieces.push(decodeXmlEntities(m[1] ?? ""));
+  while ((m = tokenRe.exec(xmlFragment)) !== null) {
+    if (m[1] !== undefined) {
+      pieces.push(decodeXmlEntities(m[1]));
+    } else if (m[0].startsWith("<w:tab")) {
+      pieces.push("\t");
+    } else {
+      pieces.push("\n");
+    }
   }
   return pieces.join("").trim();
 }
@@ -522,7 +526,15 @@ export async function createDocx(
         if (block.title) {
           runs.push(new TextRun({ text: `${stripXmlControlChars(block.title)}: `, bold: true, color: accent }));
         }
-        runs.push(new TextRun({ text: stripXmlControlChars(block.text) }));
+        const lines = block.text.split(/\r?\n/);
+        lines.forEach((line, idx) => {
+          runs.push(
+            new TextRun({
+              text: stripXmlControlChars(line),
+              ...(idx > 0 ? { break: 1 } : {}),
+            }),
+          );
+        });
         children.push(
           new Paragraph({
             spacing: { before: 120, after: 140 },
@@ -739,8 +751,15 @@ function serializeDocxBlocksXml(blocks: DocxBlock[]): string {
       case "callout": {
         const accent = normalizeHex(block.accentColor, "2563EB");
         const prefix = block.title ? `<w:r><w:rPr><w:b/><w:color w:val="${accent}"/></w:rPr><w:t xml:space="preserve">${escapeXml(block.title)}: </w:t></w:r>` : "";
+        const bodyRuns = block.text
+          .split(/\r?\n/)
+          .map(
+            (line, idx) =>
+              `<w:r>${idx > 0 ? "<w:br/>" : ""}<w:t xml:space="preserve">${escapeXml(line)}</w:t></w:r>`,
+          )
+          .join("");
         chunks.push(
-          `<w:p><w:pPr><w:shd w:val="clear" w:color="auto" w:fill="EFF6FF"/><w:pBdr><w:left w:val="single" w:sz="18" w:space="8" w:color="${accent}"/></w:pBdr></w:pPr>${prefix}<w:r><w:t xml:space="preserve">${escapeXml(block.text)}</w:t></w:r></w:p>`,
+          `<w:p><w:pPr><w:shd w:val="clear" w:color="auto" w:fill="EFF6FF"/><w:pBdr><w:left w:val="single" w:sz="18" w:space="8" w:color="${accent}"/></w:pBdr></w:pPr>${prefix}${bodyRuns}</w:p>`,
         );
         break;
       }

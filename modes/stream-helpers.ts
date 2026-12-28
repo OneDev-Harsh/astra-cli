@@ -1,3 +1,4 @@
+import { asSchema, type ToolCallRepairFunction, type ToolSet } from "ai";
 import chalk from "chalk";
 import {
   LocalProviderError,
@@ -5,7 +6,10 @@ import {
   isLocalProvider,
   type ResolvedProviderConfig,
 } from "../ai/index.ts";
+import type { DocumentFormat } from "../core/documents/types.ts";
 import type { SpinnerContext } from "../tui/spinner.ts";
+
+export type { DocumentFormat };
 
 const CORE_CODING_TOOL_NAMES = new Set([
   "read_file",
@@ -58,6 +62,20 @@ export const DOCUMENT_TOOL_NAMES = new Set([
   "edit_pdf_doc",
 ]);
 
+export const DOCUMENT_TOOLS_BY_FORMAT: Record<DocumentFormat, readonly [string, string]> = {
+  docx: ["create_word_doc", "edit_word_doc"],
+  xlsx: ["create_excel_workbook", "edit_excel_workbook"],
+  pptx: ["create_presentation", "edit_presentation"],
+  pdf: ["create_pdf_doc", "edit_pdf_doc"],
+};
+
+const FORMAT_LABELS: Record<DocumentFormat, string> = {
+  docx: "Word (.docx)",
+  xlsx: "Excel (.xlsx)",
+  pptx: "PowerPoint (.pptx)",
+  pdf: "PDF (.pdf)",
+};
+
 export { CORE_BROWSER_TOOL_NAMES };
 
 export const BROWSER_AUTOMATION_INSTRUCTION =
@@ -108,6 +126,66 @@ export function isBrowserAutomationRequest(goal: string): boolean {
 }
 
 /**
+ * Detect specific document formats requested in a user prompt without false-triggering
+ * on source code filenames like `docx-engine.ts`, `pdf-engine.ts`, or `document-tools.ts`.
+ */
+export function detectRequestedDocumentFormats(prompt: string): Set<DocumentFormat> {
+  const clean = prompt.trim();
+  const formats = new Set<DocumentFormat>();
+  if (!clean) return formats;
+
+  if (
+    /(?:^|[\s"'`(\[/\\])[a-zA-Z0-9_.\-]+\.docx(?=$|[\s"'`),:;?!\]]|\.(?:$|\s))/i.test(clean) ||
+    /(?<![./_-])\b(?:docx|word\s+(?:doc|document|report|file)s?)\b(?![./_-])/i.test(clean)
+  ) {
+    formats.add("docx");
+  }
+
+  if (
+    /(?:^|[\s"'`(\[/\\])[a-zA-Z0-9_.\-]+\.xlsx(?=$|[\s"'`),:;?!\]]|\.(?:$|\s))/i.test(clean) ||
+    /(?<![./_-])\b(?:xlsx|excel|spreadsheets?|workbooks?)\b(?![./_-])/i.test(clean)
+  ) {
+    formats.add("xlsx");
+  }
+
+  if (
+    /(?:^|[\s"'`(\[/\\])[a-zA-Z0-9_.\-]+\.pptx(?=$|[\s"'`),:;?!\]]|\.(?:$|\s))/i.test(clean) ||
+    /(?<![./_-])\b(?:pptx?|powerpoint|presentations?|slide\s*decks?|slides)\b(?![./_-])/i.test(clean)
+  ) {
+    formats.add("pptx");
+  }
+
+  if (
+    /(?:^|[\s"'`(\[/\\])[a-zA-Z0-9_.\-]+\.pdf(?=$|[\s"'`),:;?!\]]|\.(?:$|\s))/i.test(clean) ||
+    /(?<![./_-])\b(?:pdfs?|acroform)\b(?![./_-])/i.test(clean)
+  ) {
+    formats.add("pdf");
+  }
+
+  return formats;
+}
+
+/**
+ * Resolve the allowed document tool names for local `core` mode.
+ * Always attaches `inspect_document` + `read_document`, plus ONLY the
+ * requested format pair(s) when detected (falling back to all 10 when unspecified).
+ */
+export function getAllowedDocumentToolNames(
+  formats?: ReadonlySet<DocumentFormat> | null,
+): Set<string> {
+  if (!formats || formats.size === 0) {
+    return DOCUMENT_TOOL_NAMES;
+  }
+  const allowed = new Set<string>(["inspect_document", "read_document"]);
+  for (const fmt of formats) {
+    const pair = DOCUMENT_TOOLS_BY_FORMAT[fmt];
+    allowed.add(pair[0]);
+    allowed.add(pair[1]);
+  }
+  return allowed;
+}
+
+/**
  * Detect whether a prompt involves reading, inspecting, creating, or editing
  * Word (.docx), Excel (.xlsx), PowerPoint (.pptx), or PDF (.pdf) documents
  * without false-triggering on code filenames like `pdf-engine.ts` or `document-tools.ts`.
@@ -116,18 +194,12 @@ export function isDocumentRequest(goal: string): boolean {
   const clean = goal.trim();
   if (!clean) return false;
 
-  if (
-    /(?:^|[\s"'`(\[/\\])[a-zA-Z0-9_.\-]+\.(?:docx|xlsx|pptx|pdf)(?=$|[\s"'`),:;?!\]]|\.(?:$|\s))/i.test(
-      clean,
-    )
-  ) {
+  if (detectRequestedDocumentFormats(clean).size > 0) {
     return true;
   }
 
   if (
-    /(?<![./_-])\b(?:powerpoint|presentation|slide\s+deck|slides|ppt|pptx|word\s+doc(?:ument)?|docx|excel|spreadsheet|workbook|xlsx|pdf|acroform|fill\s+(?:out\s+)?(?:the\s+)?form)\b(?![./_-])/i.test(
-      clean,
-    )
+    /(?<![./_-])\bfill\s+(?:out\s+)?(?:the\s+)?form\b(?![./_-])/i.test(clean)
   ) {
     return true;
   }
@@ -199,6 +271,7 @@ export function filterToolsForProfile<T extends Record<string, any>>(
     isUiRequest?: boolean;
     isBrowserRequest?: boolean;
     isDocumentRequest?: boolean;
+    documentFormats?: ReadonlySet<DocumentFormat>;
     dynamicMcpNames?: Iterable<string>;
   },
 ): T {
@@ -207,6 +280,9 @@ export function filterToolsForProfile<T extends Record<string, any>>(
   }
 
   const dynamicNames = new Set(options?.dynamicMcpNames ?? []);
+  const allowedDocNames = options?.isDocumentRequest
+    ? getAllowedDocumentToolNames(options.documentFormats)
+    : null;
   const maxToolChars = getCoreToolOutputLimit(resolved);
   const filtered: Record<string, any> = {};
 
@@ -216,7 +292,7 @@ export function filterToolsForProfile<T extends Record<string, any>>(
       dynamicNames.has(name) ||
       (options?.isUiRequest && CORE_UI_TOOL_NAMES.has(name)) ||
       (options?.isBrowserRequest && CORE_BROWSER_TOOL_NAMES.has(name)) ||
-      (options?.isDocumentRequest && DOCUMENT_TOOL_NAMES.has(name))
+      (allowedDocNames !== null && allowedDocNames.has(name))
     ) {
       filtered[name] = wrapCoreToolWithBudget(toolDef, maxToolChars);
     }
@@ -343,7 +419,11 @@ export async function streamAgentResponse(
  */
 export function getLocalToolProfileNotice(
   resolved?: ResolvedProviderConfig | null,
-  options?: { browserToolsEnabled?: boolean; documentToolsEnabled?: boolean },
+  options?: {
+    browserToolsEnabled?: boolean;
+    documentToolsEnabled?: boolean;
+    documentFormats?: ReadonlySet<DocumentFormat>;
+  },
 ): string | null {
   if (!resolved || !isLocalProvider(resolved.provider)) return null;
   if (resolved.resolvedToolProfile !== "core") return null;
@@ -354,7 +434,14 @@ export function getLocalToolProfileNotice(
   }
   const extras: string[] = [];
   if (options?.browserToolsEnabled) extras.push("essential browser automation tools");
-  if (options?.documentToolsEnabled) extras.push("document tools");
+  if (options?.documentToolsEnabled) {
+    const fmts = options.documentFormats ? [...options.documentFormats] : [];
+    if (fmts.length > 0) {
+      extras.push(`${fmts.map((f) => FORMAT_LABELS[f]).join(" & ")} document tools`);
+    } else {
+      extras.push("document tools");
+    }
+  }
   if (extras.length > 0) {
     return chalk.dim(
       `  ℹ Using 'core' tool profile with ${extras.join(" & ")} enabled (pass --tool-profile full for all tools).`,
@@ -363,6 +450,125 @@ export function getLocalToolProfileNotice(
   return chalk.dim(
     "  ℹ Using 'core' tool profile for local model (essential coding tools; ask to use browser/docs or pass --tool-profile full for all tools).",
   );
+}
+
+const STRINGIFIED_ARRAY_FIELD_NAMES = new Set([
+  "blocks",
+  "operations",
+  "sheets",
+  "slides",
+  "rows",
+  "items",
+  "headers",
+  "bullets",
+  "leftColumn",
+  "rightColumn",
+  "cells",
+  "sourcePaths",
+  "pages",
+  "slideNumbers",
+  "newOrder",
+  "keywords",
+  "labels",
+  "series",
+  "values",
+  "metrics",
+  "elements",
+  "columnWidths",
+  "merges",
+  "validations",
+]);
+
+function stripMarkdownCodeFences(raw: string): string {
+  const trimmed = raw.trim();
+  const match = /^```(?:json|javascript|ts)?\s*([\s\S]*?)\s*```$/i.exec(trimmed);
+  return match?.[1] !== undefined ? match[1].trim() : trimmed;
+}
+
+function tryParseLenientJson(raw: string): unknown | undefined {
+  const clean = stripMarkdownCodeFences(raw);
+  try {
+    return JSON.parse(clean);
+  } catch {
+    // Retry after fixing trailing commas (`,}` / `,]`)
+    const noTrailingCommas = clean.replace(/,\s*([}\]])/g, "$1");
+    try {
+      return JSON.parse(noTrailingCommas);
+    } catch {
+      // Retry once if the model left one extra stray trailing closing bracket/brace
+      if (noTrailingCommas.endsWith("}}") || noTrailingCommas.endsWith("]]") || noTrailingCommas.endsWith("]}")) {
+        try {
+          return JSON.parse(noTrailingCommas.slice(0, -1));
+        } catch {
+          return undefined;
+        }
+      }
+      return undefined;
+    }
+  }
+}
+
+function repairToolInputValue(val: unknown, keyHint?: string): unknown {
+  if (typeof val === "string" && keyHint && STRINGIFIED_ARRAY_FIELD_NAMES.has(keyHint)) {
+    const parsed = tryParseLenientJson(val);
+    if (Array.isArray(parsed)) {
+      return parsed.map((el) => repairToolInputValue(el));
+    }
+    return val;
+  }
+
+  if (Array.isArray(val)) {
+    return val.map((el) => repairToolInputValue(el));
+  }
+
+  if (val && typeof val === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val)) {
+      out[k] = repairToolInputValue(v, k);
+    }
+    return out;
+  }
+
+  return val;
+}
+
+/**
+ * AI SDK v6 `experimental_repairToolCall` hook that repairs small-model mistakes:
+ *  - Markdown code fences wrapping tool input JSON
+ *  - Trailing commas or single extra stray closing delimiter
+ *  - Stringified JSON arrays passed for `blocks`, `operations`, `sheets`, `slides`, `rows`, `items`, etc.
+ * Re-validates strictly against the target tool's schema before returning, or returns null cleanly.
+ */
+export function createToolCallRepairHandler<TOOLS extends ToolSet>(): ToolCallRepairFunction<TOOLS> {
+  return async ({ toolCall, tools }) => {
+    try {
+      const targetTool = tools[toolCall.toolName];
+      if (!targetTool || typeof targetTool !== "object" || !("inputSchema" in targetTool)) {
+        return null;
+      }
+
+      const rawParsed = tryParseLenientJson(toolCall.input);
+      if (!rawParsed || typeof rawParsed !== "object" || Array.isArray(rawParsed)) {
+        return null;
+      }
+
+      const repaired = repairToolInputValue(rawParsed);
+      const schema = asSchema(targetTool.inputSchema as Parameters<typeof asSchema>[0]);
+      if (schema.validate) {
+        const validation = await schema.validate(repaired);
+        if (!validation.success) {
+          return null;
+        }
+      }
+
+      return {
+        ...toolCall,
+        input: JSON.stringify(repaired),
+      };
+    } catch {
+      return null;
+    }
+  };
 }
 
 /**

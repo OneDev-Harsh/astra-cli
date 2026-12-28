@@ -28,7 +28,7 @@ import {
   createReadOnlyDocumentTools,
   READ_ONLY_DOCUMENT_TOOL_NAMES,
 } from "../agent/document-tools";
-import { isDocumentRequest } from "../stream-helpers.ts";
+import { createToolCallRepairHandler, isDocumentRequest } from "../stream-helpers.ts";
 import { ToolLoopAgent, stepCountIs } from "ai";
 import { getAgentModel, getMultiRetryConfig } from "../../ai";
 import { withRetry } from "../../core/retry";
@@ -409,6 +409,7 @@ export class MultiAgentOrchestrator {
       model,
       stopWhen: stepCountIs(agentConfig.maxSteps),
       tools,
+      experimental_repairToolCall: createToolCallRepairHandler(),
       instructions: [
         projectContext ? ProjectContextLoader.injectContextBlock(projectContext) : "",
         this._buildSystemPrompt(agentConfig),

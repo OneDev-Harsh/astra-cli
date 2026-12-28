@@ -40,58 +40,143 @@ export const ALL_DOCUMENT_TOOL_NAMES = new Set<string>([
 ]);
 
 export const DOCUMENT_AUTOMATION_INSTRUCTION =
-  "NATIVE DOCUMENT CAPABILITIES: You have native pure-JS tools for .docx, .xlsx, .pptx, and .pdf files. " +
-  "Always call 'inspect_document' (and 'read_document' if needed) BEFORE editing any existing Office/PDF file. " +
-  "When updating an existing document, use the matching 'edit_*' tool instead of 'create_*' so themes, styles, formulas, and slide masters are preserved. " +
-  "Never use UTF-8 text tools ('read_file', 'modify_file', 'replace_in_file') on binary Office/PDF documents.";
+  "NATIVE DOCUMENT TOOLS (.docx, .xlsx, .pptx, .pdf via binary staging):\n" +
+  "- Pass `blocks`, `operations`, `sheets`, and `slides` as native JSON arrays (never stringified JSON strings).\n" +
+  "- Parent directories are created automatically on save; never run `mkdir`, `create_folder`, or `list_files` first.\n" +
+  "- Inspect/read existing files with `inspect_document` / `read_document` and update via `edit_*`; for long reports, create initial sections with `create_*` then append via `edit_*`.\n" +
+  "- Never claim a document was created or updated if a tool call returned an error; fix the reported error and retry, or tell the user clearly what failed.";
 
-const docxBlockSchema: z.ZodType<DocxBlock> = z.discriminatedUnion("type", [
-  z.object({
-    type: z.literal("heading"),
-    level: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4)]).optional(),
-    text: z.string(),
-  }),
-  z.object({
-    type: z.literal("paragraph"),
-    text: z.string(),
-    bold: z.boolean().optional(),
-    italic: z.boolean().optional(),
-    underline: z.boolean().optional(),
-    color: z.string().optional(),
-    align: z.enum(["left", "center", "right", "justify"]).optional(),
-  }),
-  z.object({
-    type: z.literal("bullet_list"),
-    items: z.array(z.string()),
-  }),
-  z.object({
-    type: z.literal("numbered_list"),
-    items: z.array(z.string()),
-  }),
-  z.object({
-    type: z.literal("table"),
-    headers: z.array(z.string()),
-    rows: z.array(z.array(z.union([z.string(), z.number()]))),
-    headerFill: z.string().optional(),
-  }),
-  z.object({
-    type: z.literal("callout"),
-    title: z.string().optional(),
-    text: z.string(),
-    accentColor: z.string().optional(),
-  }),
-  z.object({ type: z.literal("divider") }),
-  z.object({ type: z.literal("page_break") }),
-  z.object({
-    type: z.literal("image"),
-    path: z.string().min(1),
-    width: z.number().positive().optional(),
-    height: z.number().positive().optional(),
-    caption: z.string().optional(),
-  }),
-]);
+function parseStringifiedArray(raw: unknown): unknown {
+  if (typeof raw !== "string") return raw;
+  const trimmed = raw
+    .trim()
+    .replace(/^```(?:json|javascript|ts)?\s*([\s\S]*?)\s*```$/i, "$1")
+    .trim();
+  if (!trimmed.startsWith("[")) return raw;
+  try {
+    const parsed = JSON.parse(trimmed);
+    return Array.isArray(parsed) ? parsed : raw;
+  } catch {
+    return raw;
+  }
+}
 
-const docxEditOpSchema: z.ZodType<DocxEditOperation> = z.discriminatedUnion("op", [
+/**
+ * Wraps array fields so accidental stringified JSON arrays (`"[{...}]"`)
+ * are coerced cleanly at parse time while keeping `"type": "array"` in emitted JSON Schema.
+ */
+function jsonArrayField<T extends z.ZodTypeAny>(schema: T) {
+  return z.preprocess(parseStringifiedArray, schema);
+}
+
+const docxHeadingSchema = z.object({
+  type: z.literal("heading"),
+  level: z.number().optional(),
+  text: z.string(),
+});
+
+const docxCalloutSchema = z.object({
+  type: z.literal("callout"),
+  title: z.string().optional(),
+  text: z.string().optional(),
+  items: jsonArrayField(z.array(z.string())).optional(),
+  accentColor: z.string().optional(),
+});
+
+const docxBlockSchema = z
+  .discriminatedUnion("type", [
+    docxHeadingSchema,
+    z.object({
+      type: z.literal("paragraph"),
+      text: z.string(),
+      bold: z.boolean().optional(),
+      italic: z.boolean().optional(),
+      underline: z.boolean().optional(),
+      color: z.string().optional(),
+      align: z.enum(["left", "center", "right", "justify"]).optional(),
+    }),
+    z.object({
+      type: z.literal("bullet_list"),
+      items: jsonArrayField(z.array(z.string())),
+    }),
+    z.object({
+      type: z.literal("numbered_list"),
+      items: jsonArrayField(z.array(z.string())),
+    }),
+    z.object({
+      type: z.literal("table"),
+      headers: jsonArrayField(z.array(z.string())),
+      rows: jsonArrayField(z.array(z.array(z.union([z.string(), z.number()])))),
+      headerFill: z.string().optional(),
+    }),
+    docxCalloutSchema,
+    z.object({ type: z.literal("divider") }),
+    z.object({
+      type: z.literal("page_break"),
+      text: z.string().optional(),
+    }),
+    z.object({
+      type: z.literal("image"),
+      path: z.string().min(1),
+      width: z.number().positive().optional(),
+      height: z.number().positive().optional(),
+      caption: z.string().optional(),
+    }),
+  ])
+  .superRefine((b, ctx) => {
+    if (
+      b.type === "callout" &&
+      !(typeof b.text === "string" && b.text.trim().length > 0) &&
+      !(Array.isArray(b.items) && b.items.some((i) => i.trim().length > 0))
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "Callout block requires 'text' or non-empty 'items'.",
+      });
+    }
+  });
+
+type RawDocxBlock = z.infer<typeof docxBlockSchema>;
+
+function normalizeDocxLevel(rawLevel: number | undefined, defaultLevel: 1 | 2): 1 | 2 | 3 | 4 {
+  if (rawLevel === undefined || !Number.isFinite(rawLevel)) return defaultLevel;
+  const clamped = Math.min(4, Math.max(1, Math.round(rawLevel)));
+  return clamped as 1 | 2 | 3 | 4;
+}
+
+function normalizeCalloutText(text?: string, items?: string[]): string {
+  const cleanText = typeof text === "string" ? text.trim() : "";
+  const itemLines = Array.isArray(items)
+    ? items.map((s) => `• ${s.trim()}`).filter((s) => s.length > 2)
+    : [];
+  return [cleanText, itemLines.join("\n")].filter(Boolean).join("\n");
+}
+
+function normalizeDocxBlocks(blocks: RawDocxBlock[], defaultHeadingLevel: 1 | 2): DocxBlock[] {
+  return blocks.map((block): DocxBlock => {
+    switch (block.type) {
+      case "heading":
+        return {
+          type: "heading",
+          level: normalizeDocxLevel(block.level, defaultHeadingLevel),
+          text: block.text,
+        };
+      case "callout":
+        return {
+          type: "callout",
+          title: block.title,
+          text: normalizeCalloutText(block.text, block.items),
+          accentColor: block.accentColor,
+        };
+      case "page_break":
+        return { type: "page_break" };
+      default:
+        return block;
+    }
+  });
+}
+
+const docxEditOpSchema = z.discriminatedUnion("op", [
   z.object({
     op: z.literal("find_replace"),
     find: z.string().min(1),
@@ -102,12 +187,12 @@ const docxEditOpSchema: z.ZodType<DocxEditOperation> = z.discriminatedUnion("op"
   }),
   z.object({
     op: z.literal("append_blocks"),
-    blocks: z.array(docxBlockSchema).min(1),
+    blocks: jsonArrayField(z.array(docxBlockSchema).min(1)),
   }),
   z.object({
     op: z.literal("insert_after_heading"),
     headingText: z.string().min(1),
-    blocks: z.array(docxBlockSchema).min(1),
+    blocks: jsonArrayField(z.array(docxBlockSchema).min(1)),
   }),
   z.object({
     op: z.literal("update_table_cell"),
@@ -129,6 +214,24 @@ const docxEditOpSchema: z.ZodType<DocxEditOperation> = z.discriminatedUnion("op"
   }),
 ]);
 
+type RawDocxEditOp = z.infer<typeof docxEditOpSchema>;
+
+function normalizeDocxOperations(ops: RawDocxEditOp[]): DocxEditOperation[] {
+  return ops.map((op): DocxEditOperation => {
+    if (op.op === "append_blocks") {
+      return { op: "append_blocks", blocks: normalizeDocxBlocks(op.blocks, 2) };
+    }
+    if (op.op === "insert_after_heading") {
+      return {
+        op: "insert_after_heading",
+        headingText: op.headingText,
+        blocks: normalizeDocxBlocks(op.blocks, 2),
+      };
+    }
+    return op;
+  });
+}
+
 const excelCellSchema = z.union([
   z.string(),
   z.number(),
@@ -140,50 +243,52 @@ const excelCellSchema = z.union([
   }),
 ]);
 
-const xlsxSheetSchema: z.ZodType<XlsxCreateSheetInput> = z.object({
+const xlsxSheetSchema: z.ZodType<XlsxCreateSheetInput, z.ZodTypeDef, unknown> = z.object({
   name: z.string().min(1),
-  headers: z.array(z.string()).optional(),
-  rows: z.array(z.array(excelCellSchema)),
-  columnWidths: z.array(z.number().positive()).optional(),
+  headers: jsonArrayField(z.array(z.string())).optional(),
+  rows: jsonArrayField(z.array(z.array(excelCellSchema))),
+  columnWidths: jsonArrayField(z.array(z.number().positive())).optional(),
   freezeTopRow: z.boolean().optional(),
   autoFilter: z.boolean().optional(),
   zebraStriping: z.boolean().optional(),
   headerFill: z.string().optional(),
-  merges: z.array(z.string()).optional(),
-  validations: z
-    .array(z.object({ range: z.string().min(1), values: z.array(z.string()).min(1) }))
-    .optional(),
+  merges: jsonArrayField(z.array(z.string())).optional(),
+  validations: jsonArrayField(
+    z.array(z.object({ range: z.string().min(1), values: jsonArrayField(z.array(z.string()).min(1)) })),
+  ).optional(),
 });
 
-const xlsxEditOpSchema: z.ZodType<XlsxEditOperation> = z.discriminatedUnion("op", [
+const xlsxEditOpSchema: z.ZodType<XlsxEditOperation, z.ZodTypeDef, unknown> = z.discriminatedUnion("op", [
   z.object({ op: z.literal("add_sheet"), sheet: xlsxSheetSchema }),
   z.object({ op: z.literal("rename_sheet"), from: z.string().min(1), to: z.string().min(1) }),
   z.object({ op: z.literal("delete_sheet"), sheet: z.string().min(1) }),
   z.object({
     op: z.literal("set_cells"),
     sheet: z.string().min(1),
-    cells: z.array(
-      z.object({
-        ref: z.string().min(1),
-        value: z.union([z.string(), z.number(), z.boolean(), z.null()]).optional(),
-        formula: z.string().optional(),
-        numFmt: z.string().optional(),
-        bold: z.boolean().optional(),
-        fill: z.string().optional(),
-        fontColor: z.string().optional(),
-      }),
+    cells: jsonArrayField(
+      z.array(
+        z.object({
+          ref: z.string().min(1),
+          value: z.union([z.string(), z.number(), z.boolean(), z.null()]).optional(),
+          formula: z.string().optional(),
+          numFmt: z.string().optional(),
+          bold: z.boolean().optional(),
+          fill: z.string().optional(),
+          fontColor: z.string().optional(),
+        }),
+      ),
     ),
   }),
   z.object({
     op: z.literal("append_rows"),
     sheet: z.string().min(1),
-    rows: z.array(z.array(excelCellSchema)),
+    rows: jsonArrayField(z.array(z.array(excelCellSchema))),
   }),
   z.object({
     op: z.literal("insert_rows"),
     sheet: z.string().min(1),
     rowIndex: z.number().int().min(1),
-    rows: z.array(z.array(excelCellSchema)),
+    rows: jsonArrayField(z.array(z.array(excelCellSchema))),
   }),
   z.object({
     op: z.literal("delete_rows"),
@@ -208,41 +313,43 @@ const xlsxEditOpSchema: z.ZodType<XlsxEditOperation> = z.discriminatedUnion("op"
   z.object({ op: z.literal("set_auto_filter"), sheet: z.string().min(1), range: z.string().min(1) }),
 ]);
 
-const pptxSlideSchema: z.ZodType<PptxSlideInput> = z.object({
+const pptxSlideSchema: z.ZodType<PptxSlideInput, z.ZodTypeDef, unknown> = z.object({
   layout: z
     .enum(["title", "section", "bullets", "two_column", "table", "chart", "metrics", "quote", "blank"])
     .optional(),
   title: z.string().optional(),
   subtitle: z.string().optional(),
-  bullets: z.array(z.string()).optional(),
-  leftColumn: z.array(z.string()).optional(),
-  rightColumn: z.array(z.string()).optional(),
+  bullets: jsonArrayField(z.array(z.string())).optional(),
+  leftColumn: jsonArrayField(z.array(z.string())).optional(),
+  rightColumn: jsonArrayField(z.array(z.string())).optional(),
   table: z
     .object({
-      headers: z.array(z.string()),
-      rows: z.array(z.array(z.union([z.string(), z.number()]))),
+      headers: jsonArrayField(z.array(z.string())),
+      rows: jsonArrayField(z.array(z.array(z.union([z.string(), z.number()])))),
     })
     .optional(),
   chart: z
     .object({
       type: z.enum(["bar", "line", "pie", "doughnut"]),
       title: z.string().optional(),
-      labels: z.array(z.string()),
-      series: z.array(z.object({ name: z.string(), values: z.array(z.number()) })),
+      labels: jsonArrayField(z.array(z.string())),
+      series: jsonArrayField(
+        z.array(z.object({ name: z.string(), values: jsonArrayField(z.array(z.number())) })),
+      ),
     })
     .optional(),
-  metrics: z
-    .array(
+  metrics: jsonArrayField(
+    z.array(
       z.object({
         label: z.string(),
         value: z.string(),
         caption: z.string().optional(),
       }),
-    )
-    .optional(),
+    ),
+  ).optional(),
   quote: z.object({ text: z.string(), attribution: z.string().optional() }).optional(),
-  elements: z
-    .array(
+  elements: jsonArrayField(
+    z.array(
       z.discriminatedUnion("kind", [
         z.object({
           kind: z.literal("text"),
@@ -264,18 +371,18 @@ const pptxSlideSchema: z.ZodType<PptxSlideInput> = z.object({
           h: z.number(),
         }),
       ]),
-    )
-    .optional(),
+    ),
+  ).optional(),
   imagePath: z.string().optional(),
   notes: z.string().optional(),
 });
 
-const pptxEditOpSchema: z.ZodType<PptxEditOperation> = z.discriminatedUnion("op", [
+const pptxEditOpSchema: z.ZodType<PptxEditOperation, z.ZodTypeDef, unknown> = z.discriminatedUnion("op", [
   z.object({
     op: z.literal("find_replace"),
     find: z.string().min(1),
     replace: z.string(),
-    slideNumbers: z.array(z.number().int().min(1)).optional(),
+    slideNumbers: jsonArrayField(z.array(z.number().int().min(1))).optional(),
     matchCase: z.boolean().optional(),
     includeNotes: z.boolean().optional(),
   }),
@@ -283,7 +390,7 @@ const pptxEditOpSchema: z.ZodType<PptxEditOperation> = z.discriminatedUnion("op"
     op: z.literal("update_slide_text"),
     slideNumber: z.number().int().min(1),
     title: z.string().optional(),
-    bodyLines: z.array(z.string()).optional(),
+    bodyLines: jsonArrayField(z.array(z.string())).optional(),
   }),
   z.object({
     op: z.literal("set_speaker_notes"),
@@ -292,71 +399,124 @@ const pptxEditOpSchema: z.ZodType<PptxEditOperation> = z.discriminatedUnion("op"
   }),
   z.object({
     op: z.literal("reorder_slides"),
-    newOrder: z.array(z.number().int().min(1)).min(1),
+    newOrder: jsonArrayField(z.array(z.number().int().min(1)).min(1)),
   }),
   z.object({
     op: z.literal("delete_slides"),
-    slideNumbers: z.array(z.number().int().min(1)).min(1),
+    slideNumbers: jsonArrayField(z.array(z.number().int().min(1)).min(1)),
   }),
   z.object({
     op: z.literal("append_slides"),
-    slides: z.array(
-      z.object({
-        title: z.string().min(1),
-        bullets: z.array(z.string()).optional(),
-        notes: z.string().optional(),
-      }),
+    slides: jsonArrayField(
+      z.array(
+        z.object({
+          title: z.string().min(1),
+          bullets: jsonArrayField(z.array(z.string())).optional(),
+          notes: z.string().optional(),
+        }),
+      ),
     ),
   }),
 ]);
 
-const pdfBlockSchema: z.ZodType<PdfBlock> = z.discriminatedUnion("type", [
-  z.object({
-    type: z.literal("heading"),
-    level: z.union([z.literal(1), z.literal(2), z.literal(3)]).optional(),
-    text: z.string(),
-  }),
-  z.object({
-    type: z.literal("paragraph"),
-    text: z.string(),
-    bold: z.boolean().optional(),
-    align: z.enum(["left", "center", "right"]).optional(),
-  }),
-  z.object({ type: z.literal("bullet_list"), items: z.array(z.string()) }),
-  z.object({
-    type: z.literal("table"),
-    headers: z.array(z.string()),
-    rows: z.array(z.array(z.union([z.string(), z.number()]))),
-  }),
-  z.object({ type: z.literal("callout"), title: z.string().optional(), text: z.string() }),
-  z.object({
-    type: z.literal("image"),
-    path: z.string().min(1),
-    width: z.number().positive().optional(),
-    height: z.number().positive().optional(),
-    caption: z.string().optional(),
-  }),
-  z.object({ type: z.literal("page_break") }),
-]);
+const pdfCalloutSchema = z.object({
+  type: z.literal("callout"),
+  title: z.string().optional(),
+  text: z.string().optional(),
+  items: jsonArrayField(z.array(z.string())).optional(),
+});
 
-const pdfEditOpSchema: z.ZodType<PdfEditOperation> = z.discriminatedUnion("op", [
+const pdfBlockSchema = z
+  .discriminatedUnion("type", [
+    z.object({
+      type: z.literal("heading"),
+      level: z.number().optional(),
+      text: z.string(),
+    }),
+    z.object({
+      type: z.literal("paragraph"),
+      text: z.string(),
+      bold: z.boolean().optional(),
+      align: z.enum(["left", "center", "right"]).optional(),
+    }),
+    z.object({ type: z.literal("bullet_list"), items: jsonArrayField(z.array(z.string())) }),
+    z.object({
+      type: z.literal("table"),
+      headers: jsonArrayField(z.array(z.string())),
+      rows: jsonArrayField(z.array(z.array(z.union([z.string(), z.number()])))),
+    }),
+    pdfCalloutSchema,
+    z.object({
+      type: z.literal("image"),
+      path: z.string().min(1),
+      width: z.number().positive().optional(),
+      height: z.number().positive().optional(),
+      caption: z.string().optional(),
+    }),
+    z.object({ type: z.literal("page_break"), text: z.string().optional() }),
+  ])
+  .superRefine((b, ctx) => {
+    if (
+      b.type === "callout" &&
+      !(typeof b.text === "string" && b.text.trim().length > 0) &&
+      !(Array.isArray(b.items) && b.items.some((i) => i.trim().length > 0))
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "Callout block requires 'text' or non-empty 'items'.",
+      });
+    }
+  });
+
+type RawPdfBlock = z.infer<typeof pdfBlockSchema>;
+
+function normalizePdfLevel(rawLevel: number | undefined): 1 | 2 | 3 {
+  if (rawLevel === undefined || !Number.isFinite(rawLevel)) return 1;
+  return Math.min(3, Math.max(1, Math.round(rawLevel))) as 1 | 2 | 3;
+}
+
+function normalizePdfBlocks(blocks?: RawPdfBlock[]): PdfBlock[] | undefined {
+  if (!blocks) return undefined;
+  return blocks.map((block): PdfBlock => {
+    switch (block.type) {
+      case "heading":
+        return {
+          type: "heading",
+          level: normalizePdfLevel(block.level),
+          text: block.text,
+        };
+      case "callout":
+        return {
+          type: "callout",
+          title: block.title,
+          text: normalizeCalloutText(block.text, block.items),
+        };
+      case "page_break":
+        return { type: "page_break" };
+      default:
+        return block;
+    }
+  });
+}
+
+const pdfEditOpSchema: z.ZodType<PdfEditOperation, z.ZodTypeDef, unknown> = z.discriminatedUnion("op", [
   z.object({
     op: z.literal("merge_pdfs"),
-    sourcePaths: z.array(z.string().min(1)).min(1),
+    sourcePaths: jsonArrayField(z.array(z.string().min(1)).min(1)),
     insertAtPage: z.number().int().min(1).optional(),
   }),
-  z.object({ op: z.literal("extract_pages"), pages: z.array(z.number().int().min(1)).min(1) }),
-  z.object({ op: z.literal("delete_pages"), pages: z.array(z.number().int().min(1)).min(1) }),
-  z.object({ op: z.literal("reorder_pages"), newOrder: z.array(z.number().int().min(1)).min(1) }),
+  z.object({ op: z.literal("extract_pages"), pages: jsonArrayField(z.array(z.number().int().min(1)).min(1)) }),
+  z.object({ op: z.literal("delete_pages"), pages: jsonArrayField(z.array(z.number().int().min(1)).min(1)) }),
+  z.object({ op: z.literal("reorder_pages"), newOrder: jsonArrayField(z.array(z.number().int().min(1)).min(1)) }),
   z.object({
     op: z.literal("rotate_pages"),
-    pages: z.array(z.number().int().min(1)).optional(),
+    pages: jsonArrayField(z.array(z.number().int().min(1))).optional(),
     degrees: z.union([z.literal(90), z.literal(180), z.literal(270)]),
   }),
   z.object({
     op: z.literal("add_text_overlay"),
     text: z.string().min(1),
-    pages: z.array(z.number().int().min(1)).optional(),
+    pages: jsonArrayField(z.array(z.number().int().min(1))).optional(),
     anchor: z.enum(["center", "header", "footer", "top-left", "bottom-right", "custom"]).optional(),
     x: z.number().optional(),
     y: z.number().optional(),
@@ -367,14 +527,14 @@ const pdfEditOpSchema: z.ZodType<PdfEditOperation> = z.discriminatedUnion("op", 
   z.object({
     op: z.literal("add_watermark"),
     text: z.string().min(1),
-    pages: z.array(z.number().int().min(1)).optional(),
+    pages: jsonArrayField(z.array(z.number().int().min(1))).optional(),
     fontSize: z.number().positive().optional(),
     opacity: z.number().min(0.05).max(1).optional(),
     rotateDegrees: z.number().optional(),
   }),
   z.object({
     op: z.literal("fill_form_fields"),
-    fields: z.record(z.string(), z.union([z.string(), z.boolean(), z.array(z.string())])),
+    fields: z.record(z.string(), z.union([z.string(), z.boolean(), jsonArrayField(z.array(z.string()))])),
     flatten: z.boolean().optional(),
   }),
   z.object({
@@ -382,7 +542,7 @@ const pdfEditOpSchema: z.ZodType<PdfEditOperation> = z.discriminatedUnion("op", 
     title: z.string().optional(),
     author: z.string().optional(),
     subject: z.string().optional(),
-    keywords: z.array(z.string()).optional(),
+    keywords: jsonArrayField(z.array(z.string())).optional(),
   }),
 ]);
 
@@ -456,7 +616,7 @@ export function createDocumentTools(executor: ToolExecutor, hooks: DocumentToolH
 
     create_word_doc: tool({
       description:
-        "Stage creation of a new formatted Word (.docx) document with headings, paragraphs, lists, tables, callouts, headers/footers, and optional images. Staged until approval.",
+        "Stage creation of a new formatted Word (.docx) document with headings, paragraphs, lists, tables, callouts, headers/footers, and optional images. Staged until approval. Parent directories are created automatically on save; do not call list_files, create_folder, or mkdir first.",
       inputSchema: z.object({
         path: z.string().min(1),
         title: z.string().optional(),
@@ -466,11 +626,14 @@ export function createDocumentTools(executor: ToolExecutor, hooks: DocumentToolH
         headerText: z.string().optional(),
         footerText: z.string().optional(),
         includePageNumbers: z.boolean().optional(),
-        blocks: z.array(docxBlockSchema).min(1),
+        blocks: jsonArrayField(z.array(docxBlockSchema).min(1)),
       }),
-      execute: async ({ path: filePath, ...spec }) => {
+      execute: async ({ path: filePath, blocks, ...spec }) => {
         const docs = await import("../../core/documents/index.ts");
-        const result = await docs.createDocx(spec, ctxHooks);
+        const result = await docs.createDocx(
+          { ...spec, blocks: normalizeDocxBlocks(blocks, 1) },
+          ctxHooks,
+        );
         const msg = executor.stageBinaryFile(filePath, result.bytes, {
           mediaType: result.mediaType,
           summary: result.summary,
@@ -486,12 +649,12 @@ export function createDocumentTools(executor: ToolExecutor, hooks: DocumentToolH
         "Losslessly edit an existing Word (.docx) document (find/replace preserving styling, append/insert blocks, update table cells, delete paragraphs, update metadata). Always inspect_document first.",
       inputSchema: z.object({
         path: z.string().min(1),
-        operations: z.array(docxEditOpSchema).min(1),
+        operations: jsonArrayField(z.array(docxEditOpSchema).min(1)),
       }),
       execute: async ({ path: filePath, operations }) => {
         const { bytes } = executor.readBinaryFile(filePath);
         const docs = await import("../../core/documents/index.ts");
-        const result = await docs.editDocx(bytes, operations, ctxHooks, filePath);
+        const result = await docs.editDocx(bytes, normalizeDocxOperations(operations), ctxHooks, filePath);
         const msg = executor.stageBinaryFile(filePath, result.bytes, {
           mediaType: result.mediaType,
           summary: result.summary,
@@ -504,12 +667,12 @@ export function createDocumentTools(executor: ToolExecutor, hooks: DocumentToolH
 
     create_excel_workbook: tool({
       description:
-        "Stage creation of a new styled multi-sheet Excel (.xlsx) workbook with headers, formulas, number formats, frozen rows, auto-filters, and validations. Staged until approval.",
+        "Stage creation of a new styled multi-sheet Excel (.xlsx) workbook with headers, formulas, number formats, frozen rows, auto-filters, and validations. Staged until approval. Parent directories are created automatically on save; do not call list_files, create_folder, or mkdir first.",
       inputSchema: z.object({
         path: z.string().min(1),
         creator: z.string().optional(),
         title: z.string().optional(),
-        sheets: z.array(xlsxSheetSchema).min(1),
+        sheets: jsonArrayField(z.array(xlsxSheetSchema).min(1)),
       }),
       execute: async ({ path: filePath, ...spec }) => {
         const docs = await import("../../core/documents/index.ts");
@@ -529,7 +692,7 @@ export function createDocumentTools(executor: ToolExecutor, hooks: DocumentToolH
         "Edit an existing Excel (.xlsx) workbook in-place (add/rename/delete sheets, set cells/formulas, append/insert/delete rows, find/replace, freeze/filter) while preserving untouched sheets/styles.",
       inputSchema: z.object({
         path: z.string().min(1),
-        operations: z.array(xlsxEditOpSchema).min(1),
+        operations: jsonArrayField(z.array(xlsxEditOpSchema).min(1)),
       }),
       execute: async ({ path: filePath, operations }) => {
         const { bytes } = executor.readBinaryFile(filePath);
@@ -547,7 +710,7 @@ export function createDocumentTools(executor: ToolExecutor, hooks: DocumentToolH
 
     create_presentation: tool({
       description:
-        "Stage creation of a themed 16:9 PowerPoint (.pptx) deck with layouts (title, bullets, two_column, table, chart, metrics, quote, blank), speaker notes, and optional images. Staged until approval.",
+        "Stage creation of a themed 16:9 PowerPoint (.pptx) deck with layouts (title, bullets, two_column, table, chart, metrics, quote, blank), speaker notes, and optional images. Staged until approval. Parent directories are created automatically on save; do not call list_files, create_folder, or mkdir first.",
       inputSchema: z.object({
         path: z.string().min(1),
         title: z.string().optional(),
@@ -565,7 +728,7 @@ export function createDocumentTools(executor: ToolExecutor, hooks: DocumentToolH
             fontFace: z.string().optional(),
           })
           .optional(),
-        slides: z.array(pptxSlideSchema).min(1),
+        slides: jsonArrayField(z.array(pptxSlideSchema).min(1)),
       }),
       execute: async ({ path: filePath, ...spec }) => {
         const docs = await import("../../core/documents/index.ts");
@@ -585,7 +748,7 @@ export function createDocumentTools(executor: ToolExecutor, hooks: DocumentToolH
         "Losslessly edit an existing PowerPoint (.pptx) presentation (find/replace, update slide text, set speaker notes, reorder/delete/append slides) preserving themes and masters.",
       inputSchema: z.object({
         path: z.string().min(1),
-        operations: z.array(pptxEditOpSchema).min(1),
+        operations: jsonArrayField(z.array(pptxEditOpSchema).min(1)),
       }),
       execute: async ({ path: filePath, operations }) => {
         const { bytes } = executor.readBinaryFile(filePath);
@@ -603,7 +766,7 @@ export function createDocumentTools(executor: ToolExecutor, hooks: DocumentToolH
 
     create_pdf_doc: tool({
       description:
-        "Stage creation of a PDF (.pdf) document using pure-JS structured blocks (headings, paragraphs, lists, tables, callouts, images, page numbers) or optional self-contained HTML via CDP. Staged until approval.",
+        "Stage creation of a PDF (.pdf) document using pure-JS structured blocks (headings, paragraphs, lists, tables, callouts, images, page numbers) or optional self-contained HTML via CDP. Staged until approval. Parent directories are created automatically on save; do not call list_files, create_folder, or mkdir first.",
       inputSchema: z.object({
         path: z.string().min(1),
         title: z.string().optional(),
@@ -614,11 +777,11 @@ export function createDocumentTools(executor: ToolExecutor, hooks: DocumentToolH
         pageSize: z.enum(["letter", "a4"]).optional(),
         html: z.string().optional(),
         allowExternalNetwork: z.boolean().optional(),
-        blocks: z.array(pdfBlockSchema).optional(),
+        blocks: jsonArrayField(z.array(pdfBlockSchema)).optional(),
       }),
-      execute: async ({ path: filePath, ...spec }) => {
+      execute: async ({ path: filePath, blocks, ...spec }) => {
         const docs = await import("../../core/documents/index.ts");
-        const result = await docs.createPdf(spec, ctxHooks);
+        const result = await docs.createPdf({ ...spec, blocks: normalizePdfBlocks(blocks) }, ctxHooks);
         const msg = executor.stageBinaryFile(filePath, result.bytes, {
           mediaType: result.mediaType,
           summary: result.summary,
@@ -634,7 +797,7 @@ export function createDocumentTools(executor: ToolExecutor, hooks: DocumentToolH
         "Edit an existing PDF (.pdf) document (merge PDFs, extract/delete/reorder/rotate pages, add text overlay or watermark, fill/flatten AcroForm fields, update metadata).",
       inputSchema: z.object({
         path: z.string().min(1),
-        operations: z.array(pdfEditOpSchema).min(1),
+        operations: jsonArrayField(z.array(pdfEditOpSchema).min(1)),
       }),
       execute: async ({ path: filePath, operations }) => {
         const { bytes } = executor.readBinaryFile(filePath);

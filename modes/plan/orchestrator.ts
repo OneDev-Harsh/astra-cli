@@ -16,6 +16,8 @@ import type { SpinnerContext, LanguageModelUsage } from "../../tui/spinner";
 import {
     BROWSER_AUTOMATION_INSTRUCTION,
     buildCompactContextSummary,
+    createToolCallRepairHandler,
+    detectRequestedDocumentFormats,
     filterToolsForProfile,
     getLocalToolProfileNotice,
     isBrowserAutomationRequest,
@@ -304,6 +306,7 @@ export async function runPlanMode(preCapturedGoal?: string): Promise<void> {
         const appCfg = getConfig();
         const isBrowserRequest = isBrowserAutomationRequest(plan.goal);
         const isDocRequest = isDocumentRequest(plan.goal);
+        const requestedDocFormats = isDocRequest ? detectRequestedDocumentFormats(plan.goal) : new Set<never>();
         const includeBrowserTools =
             (resolvedConfig?.resolvedToolProfile ?? "full") === "full" || isBrowserRequest;
         const includeDocTools =
@@ -312,6 +315,7 @@ export async function runPlanMode(preCapturedGoal?: string): Promise<void> {
         const profileNotice = getLocalToolProfileNotice(resolvedConfig, {
             browserToolsEnabled: isBrowserRequest && (resolvedConfig?.resolvedToolProfile ?? "full") === "core",
             documentToolsEnabled: isDocRequest && (resolvedConfig?.resolvedToolProfile ?? "full") === "core",
+            documentFormats: requestedDocFormats,
         });
 
         const rawTools = {
@@ -335,6 +339,7 @@ export async function runPlanMode(preCapturedGoal?: string): Promise<void> {
         const tools = filterToolsForProfile(rawTools, resolvedConfig, {
             isBrowserRequest,
             isDocumentRequest: isDocRequest,
+            documentFormats: requestedDocFormats,
             dynamicMcpNames: Object.keys(dynamicMcpTools),
         });
         const scopedContext = buildCompactContextSummary(contextSummary, resolvedConfig);
@@ -371,6 +376,7 @@ export async function runPlanMode(preCapturedGoal?: string): Promise<void> {
                 stopWhen: stepCountIs(50),
                 instructions,
                 tools,
+                experimental_repairToolCall: createToolCallRepairHandler(),
             });
 
             try {

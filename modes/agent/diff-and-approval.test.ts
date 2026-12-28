@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import fs from "fs";
 import os from "os";
 import path from "path";
+import { _resetSessionStoreCache } from "../../session/store.ts";
 import { ActionTracker } from "./action-tracker.ts";
 import { groupPending } from "./approval.ts";
 import { composeBeforeAfter, formatPatch } from "./diff-view.ts";
@@ -9,14 +10,26 @@ import { ToolExecutor } from "./tool-executor.ts";
 import { defaultAgentConfig, type ActionLog } from "./types.ts";
 
 describe("diff-view and approval grouping", () => {
+  let tmpRoot: string;
   let tmpDir: string;
+  let prevConfigDir: string | undefined;
 
   beforeEach(() => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "astra-diff-approval-"));
+    prevConfigDir = process.env.ASTRA_CONFIG_DIR;
+    tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "astra-diff-approval-"));
+    tmpDir = path.join(tmpRoot, "workspace");
+    const cfgDir = path.join(tmpRoot, "config");
+    fs.mkdirSync(tmpDir, { recursive: true });
+    fs.mkdirSync(cfgDir, { recursive: true });
+    process.env.ASTRA_CONFIG_DIR = cfgDir;
+    _resetSessionStoreCache();
   });
 
   afterEach(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    _resetSessionStoreCache();
+    if (prevConfigDir === undefined) delete process.env.ASTRA_CONFIG_DIR;
+    else process.env.ASTRA_CONFIG_DIR = prevConfigDir;
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   });
 
   test("formatPatch renders create, multi-hunk modify, delete, and no-op diffs", () => {
