@@ -20,6 +20,9 @@ const CORE_CODING_TOOL_NAMES = new Set([
   "git_status",
   "list_skills",
   "read_skill",
+  "search_workspace",
+  "recall_memory",
+  "save_memory",
   "web_search",
   "fetch_url",
 ]);

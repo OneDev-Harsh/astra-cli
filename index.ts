@@ -37,6 +37,25 @@ import { runAgentMode } from "./modes/agent/orchestrator";
 import { parseShellPolicyMode, setRuntimeShellPolicy } from "./modes/agent/shell-policy.ts";
 import { runLocalSetupFlow } from "./modes/local-setup";
 import { removeSavedProfile, switchActiveProfile } from "./modes/setup-state";
+import {
+  MemorySecretError,
+  VALID_MEMORY_CATEGORIES,
+  VALID_MEMORY_SCOPES,
+  clearMemories,
+  forgetMemory,
+  listMemories,
+  recallMemories,
+  saveMemory,
+  type MemoryCategory,
+  type MemoryScope,
+} from "./core/memory/index.ts";
+import {
+  clearWorkspaceIndex,
+  createEmbedder,
+  getWorkspaceIndexStatus,
+  indexWorkspace,
+} from "./core/rag/index.ts";
+import { closeAllMemoryDbs } from "./session";
 
 registerProcessErrorHandlers();
 
@@ -343,6 +362,268 @@ profileCmd
         (res.clearedActive ? chalk.dim(" Active profile cleared.") : "") +
         "\n",
     );
+  });
+
+function printMemoryList(opts?: { scope?: MemoryScope; category?: MemoryCategory }): void {
+  try {
+    const items = listMemories({
+      workspacePath: process.cwd(),
+      scope: opts?.scope,
+      category: opts?.category,
+      limit: 100,
+    });
+    console.log(chalk.bold("\n  Astra Durable Memory\n"));
+    if (items.length === 0) {
+      console.log(chalk.dim("  No saved memories for this workspace.\n"));
+      return;
+    }
+    for (const m of items) {
+      console.log(
+        `    • ${chalk.cyan(m.canonicalKey)} ${chalk.dim(`[${m.scope}/${m.category}]`)} ${chalk.gray(`(${m.id})`)}`,
+      );
+      console.log(`      ${m.content}`);
+    }
+    console.log();
+  } finally {
+    closeAllMemoryDbs();
+  }
+}
+
+const memoryCmd = program
+  .command("memory")
+  .description("Manage durable SQLite user memories across global and workspace scopes")
+  .option("--scope <scope>", "Filter scope: global | workspace")
+  .option("--category <category>", "Filter category")
+  .action((opts: { scope?: string; category?: string }) => {
+    const scope = opts.scope as MemoryScope | undefined;
+    const category = opts.category as MemoryCategory | undefined;
+    if (scope && !VALID_MEMORY_SCOPES.includes(scope)) {
+      console.error(chalk.red(`\n  ✗ Invalid scope "${scope}". Use: ${VALID_MEMORY_SCOPES.join(", ")}\n`));
+      process.exitCode = 1;
+      return;
+    }
+    if (category && !VALID_MEMORY_CATEGORIES.includes(category)) {
+      console.error(chalk.red(`\n  ✗ Invalid category "${category}". Use: ${VALID_MEMORY_CATEGORIES.join(", ")}\n`));
+      process.exitCode = 1;
+      return;
+    }
+    printMemoryList({ scope, category });
+  });
+
+memoryCmd
+  .command("list")
+  .description("List saved memories for this workspace and global scope")
+  .option("--scope <scope>", "Filter scope: global | workspace")
+  .option("--category <category>", "Filter category")
+  .action((opts: { scope?: string; category?: string }) => {
+    const scope = opts.scope as MemoryScope | undefined;
+    const category = opts.category as MemoryCategory | undefined;
+    if (scope && !VALID_MEMORY_SCOPES.includes(scope)) {
+      console.error(chalk.red(`\n  ✗ Invalid scope "${scope}".\n`));
+      process.exitCode = 1;
+      return;
+    }
+    if (category && !VALID_MEMORY_CATEGORIES.includes(category)) {
+      console.error(chalk.red(`\n  ✗ Invalid category "${category}".\n`));
+      process.exitCode = 1;
+      return;
+    }
+    printMemoryList({ scope, category });
+  });
+
+memoryCmd
+  .command("add <key> <content>")
+  .description("Save a durable preference, workflow, constraint, or architecture note")
+  .option("--category <category>", "Memory category (preference|workflow|architecture|tech_stack|constraint|fact)", "fact")
+  .option("--scope <scope>", "Memory scope (workspace|global)", "workspace")
+  .action(async (key: string, content: string, opts: { category: string; scope: string }) => {
+    const category = opts.category as MemoryCategory;
+    const scope = opts.scope as MemoryScope;
+    if (!VALID_MEMORY_CATEGORIES.includes(category)) {
+      console.error(chalk.red(`\n  ✗ Invalid category "${opts.category}". Use: ${VALID_MEMORY_CATEGORIES.join(", ")}\n`));
+      process.exitCode = 1;
+      return;
+    }
+    if (!VALID_MEMORY_SCOPES.includes(scope)) {
+      console.error(chalk.red(`\n  ✗ Invalid scope "${opts.scope}". Use: global, workspace\n`));
+      process.exitCode = 1;
+      return;
+    }
+    try {
+      const res = await saveMemory({
+        key,
+        content,
+        category,
+        scope,
+        workspacePath: process.cwd(),
+      });
+      console.log(
+        chalk.green(`\n  ✔ Saved [${res.record.scope}/${res.record.category}] ${res.record.canonicalKey} (${res.record.id})\n`),
+      );
+    } catch (err) {
+      if (err instanceof MemorySecretError) {
+        console.error(chalk.red(`\n  ✗ ${err.message}\n`));
+      } else {
+        console.error(chalk.red(`\n  ✗ ${err instanceof Error ? err.message : String(err)}\n`));
+      }
+      process.exitCode = 1;
+    } finally {
+      closeAllMemoryDbs();
+    }
+  });
+
+memoryCmd
+  .command("search <query>")
+  .description("Search saved memories and related past sessions")
+  .action(async (query: string) => {
+    try {
+      const res = await recallMemories({
+        query,
+        workspacePath: process.cwd(),
+        includeSessions: true,
+      });
+      console.log(`\n${res.formatted}\n`);
+    } finally {
+      closeAllMemoryDbs();
+    }
+  });
+
+memoryCmd
+  .command("forget <idOrKey>")
+  .description("Remove an active memory by id or key")
+  .action((idOrKey: string) => {
+    try {
+      const removed = forgetMemory(idOrKey, process.cwd());
+      if (removed === 0) {
+        console.log(chalk.yellow(`\n  No matching active memory found for "${idOrKey}".\n`));
+      } else {
+        console.log(chalk.green(`\n  ✔ Removed ${removed} memory record(s) for "${idOrKey}".\n`));
+      }
+    } finally {
+      closeAllMemoryDbs();
+    }
+  });
+
+memoryCmd
+  .command("clear")
+  .description("Clear saved memories")
+  .option("--scope <scope>", "Scope to clear: global | workspace")
+  .option("-y, --yes", "Skip confirmation prompt")
+  .action(async (opts: { scope?: string; yes?: boolean }) => {
+    const scope = opts.scope as MemoryScope | undefined;
+    if (scope && !VALID_MEMORY_SCOPES.includes(scope)) {
+      console.error(chalk.red(`\n  ✗ Invalid scope "${scope}".\n`));
+      process.exitCode = 1;
+      return;
+    }
+    if (!opts.yes) {
+      if (!process.stdin.isTTY) {
+        console.error(chalk.red("\n  ✗ Refusing to clear memories in non-interactive mode without --yes.\n"));
+        process.exitCode = 1;
+        return;
+      }
+      const ok = await confirm({
+        message: scope ? `Clear all ${scope} memories?` : "Clear all workspace & global memories for this project?",
+        initialValue: false,
+      });
+      if (isCancel(ok) || !ok) {
+        console.log(chalk.dim("  Cancelled.\n"));
+        return;
+      }
+    }
+    try {
+      const cleared = clearMemories({ scope, workspacePath: process.cwd() });
+      console.log(chalk.green(`\n  ✔ Cleared ${cleared} memory record(s).\n`));
+    } finally {
+      closeAllMemoryDbs();
+    }
+  });
+
+const indexCmd = program
+  .command("index")
+  .description("Build and inspect the local Hybrid RAG index (FTS5 + optional CPU embeddings)")
+  .argument("[targetPath]", "Workspace directory to index (defaults to current working directory)")
+  .option("--rebuild", "Drop existing workspace index and rebuild from scratch")
+  .action(async (targetPath: string | undefined, opts: { rebuild?: boolean }) => {
+    const ws = path.resolve(targetPath ?? process.cwd());
+    const appCfg = getConfig();
+    const embedder = createEmbedder(appCfg.rag?.embedding);
+    try {
+      const stats = await withSpinner(
+        {
+          message: `${opts.rebuild ? "Rebuilding" : "Indexing"} workspace ${path.basename(ws)}...`,
+          doneMessage: "Workspace index up to date",
+          failMessage: "Workspace indexing failed",
+        },
+        () =>
+          indexWorkspace(ws, {
+            config: appCfg.rag,
+            forceRebuild: Boolean(opts.rebuild),
+            embedder,
+          }),
+      );
+      console.log(chalk.bold("\n  Workspace RAG Index\n"));
+      console.log(`    Path     : ${chalk.cyan(stats.workspacePath)}`);
+      console.log(`    Updated  : ${stats.indexed} file(s) · Unchanged skipped: ${stats.skippedUnchanged} · Removed: ${stats.removed}`);
+      console.log(`    Chunks   : ${stats.totalChunks} total · Embedded: ${stats.embeddedChunks}${stats.embeddingModel ? ` (${stats.embeddingModel})` : " (FTS5 BM25 only)"}`);
+      console.log(`    Elapsed  : ${stats.durationMs}ms\n`);
+    } finally {
+      closeAllMemoryDbs();
+    }
+  });
+
+indexCmd
+  .command("status [targetPath]")
+  .description("Show RAG index status for a workspace")
+  .action((targetPath?: string) => {
+    const ws = path.resolve(targetPath ?? process.cwd());
+    try {
+      const status = getWorkspaceIndexStatus(ws);
+      console.log(chalk.bold("\n  Workspace RAG Status\n"));
+      console.log(`    Path       : ${chalk.cyan(status.workspacePath)}`);
+      console.log(`    Files      : ${status.indexedFiles}`);
+      console.log(`    Chunks     : ${status.totalChunks}`);
+      console.log(`    Embeddings : ${status.embeddedChunks}${status.embeddingModel ? ` (${status.embeddingModel})` : " (FTS5 BM25 only)"}`);
+      console.log(`    Updated At : ${status.lastIndexedAt ?? "never"}\n`);
+    } finally {
+      closeAllMemoryDbs();
+    }
+  });
+
+indexCmd
+  .command("rebuild [targetPath]")
+  .description("Rebuild the workspace RAG index from scratch")
+  .action(async (targetPath?: string) => {
+    const ws = path.resolve(targetPath ?? process.cwd());
+    const appCfg = getConfig();
+    const embedder = createEmbedder(appCfg.rag?.embedding);
+    try {
+      const stats = await indexWorkspace(ws, {
+        config: appCfg.rag,
+        forceRebuild: true,
+        embedder,
+      });
+      console.log(
+        chalk.green(
+          `\n  ✔ Rebuilt index for ${stats.workspacePath}: ${stats.indexed} file(s), ${stats.totalChunks} chunk(s) in ${stats.durationMs}ms.\n`,
+        ),
+      );
+    } finally {
+      closeAllMemoryDbs();
+    }
+  });
+
+indexCmd
+  .command("clear [targetPath]")
+  .description("Remove all indexed RAG chunks for a workspace")
+  .action((targetPath?: string) => {
+    const ws = path.resolve(targetPath ?? process.cwd());
+    try {
+      clearWorkspaceIndex(ws);
+      console.log(chalk.green(`\n  ✔ Cleared workspace RAG index for ${ws}.\n`));
+    } finally {
+      closeAllMemoryDbs();
+    }
   });
 
 program

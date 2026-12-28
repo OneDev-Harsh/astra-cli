@@ -11,9 +11,10 @@ import {
   appendTranscript,
   flushSessionStore,
 } from "./store";
-import { buildContextSummary } from "./session-context";
 import { ActionHistoryManager } from "./action-history";
 import { ProjectContextLoader } from "./project-context";
+import { buildSessionStartupContext } from "./context-builder";
+import { consumeSkipAutoResumeFlag } from "./runtime-flags";
 
 const C = {
   primary: chalk.hex("#a78bfa"),
@@ -63,10 +64,7 @@ export function beginSession(opts: {
   /** If true, silently resume when a clear prior session exists. Default: true. */
   autoResume?: boolean;
 }): BeginSessionResult {
-  const skipAutoResume = Boolean((globalThis as any).__ASTRA_SKIP_AUTO_RESUME__);
-  if (skipAutoResume) {
-    delete (globalThis as any).__ASTRA_SKIP_AUTO_RESUME__;
-  }
+  const skipAutoResume = consumeSkipAutoResumeFlag();
   const autoResume = (opts.autoResume ?? true) && !skipAutoResume;
 
   // ── 1. Explicit resume
@@ -97,12 +95,14 @@ export function beginSession(opts: {
     goal: opts.goal,
   });
 
-  // Automatically parse and inject project rules for new runs
-  let contextSummary: string | null = null;
+  // Automatically assemble Tier 1 context (ASTRA.md + pinned user memories) for new runs
   const localMemory = ProjectContextLoader.findAndReadContext(opts.workspacePath);
-  if (localMemory) {
-    contextSummary = ProjectContextLoader.injectContextBlock(localMemory);
-  }
+  const projectContext = localMemory ? ProjectContextLoader.injectContextBlock(localMemory) : null;
+  const assembled = buildSessionStartupContext({
+    workspacePath: opts.workspacePath,
+    projectContext,
+  });
+  const contextSummary: string | null = assembled || null;
 
   return { entry, contextSummary, autoResumed: false };
 }
@@ -158,10 +158,10 @@ export async function endSession(
 
   const summary = summariseSession(actions, agentResponse);
 
-  // Sync to historical log upon runtime compilation/exit
+  // Sync to historical log using the session's recorded workspacePath
   if (approvedActionsList.length > 0) {
-    // Fallback context: paths will be parsed natively inside history log tracking
-    await ActionHistoryManager.recordGlobalActions(sessionId, process.cwd(), approvedActionsList);
+    const workspacePath = getSession(sessionId)?.workspacePath ?? process.cwd();
+    await ActionHistoryManager.recordGlobalActions(sessionId, workspacePath, approvedActionsList);
   }
 
   updateSession(
@@ -215,9 +215,10 @@ export async function endMultiSession(
   const combinedResponse = responses.join("\n\n");
   const summary = summariseSession(allActions, combinedResponse);
 
-  // Sync the aggregated multi-agent workspace tree globally
+  // Sync the aggregated multi-agent workspace tree globally using the session's workspacePath
   if (multiAgentApprovedActions.length > 0) {
-    await ActionHistoryManager.recordGlobalActions(sessionId, process.cwd(), multiAgentApprovedActions);
+    const workspacePath = getSession(sessionId)?.workspacePath ?? process.cwd();
+    await ActionHistoryManager.recordGlobalActions(sessionId, workspacePath, multiAgentApprovedActions);
   }
 
   updateSession(
@@ -285,29 +286,27 @@ function resumeSession(
       mode: opts.mode,
       goal: opts.goal,
     });
-    
-    let contextSummary: string | null = null;
+
     const localMemory = ProjectContextLoader.findAndReadContext(opts.workspacePath);
-    if (localMemory) {
-      contextSummary = ProjectContextLoader.injectContextBlock(localMemory);
-    }
-    return { entry, contextSummary, autoResumed: false };
+    const projectContext = localMemory ? ProjectContextLoader.injectContextBlock(localMemory) : null;
+    const assembled = buildSessionStartupContext({
+      workspacePath: opts.workspacePath,
+      projectContext,
+    });
+    return { entry, contextSummary: assembled || null, autoResumed: false };
   }
 
   // Mark old session as completed before chaining
   updateSession(prev.id, { status: "completed" });
 
-  // Get rolling historical transcript window context summary
-  let contextSummary = buildContextSummary(prev, { transcriptTurns: 12 }) || "";
-
-  // Locate and prepend ASTRA.md project memory guidelines directly above historical transcript items
+  // Assemble Tier 1 context: ASTRA.md > pinned user memories > rolling resumed session transcript
   const localMemory = ProjectContextLoader.findAndReadContext(opts.workspacePath);
-  if (localMemory) {
-    const formattedBlock = ProjectContextLoader.injectContextBlock(localMemory);
-    contextSummary = contextSummary 
-      ? formattedBlock + "\n" + contextSummary 
-      : formattedBlock;
-  }
+  const projectContext = localMemory ? ProjectContextLoader.injectContextBlock(localMemory) : null;
+  const contextSummary = buildSessionStartupContext({
+    workspacePath: opts.workspacePath,
+    projectContext,
+    resumedSession: prev,
+  });
 
   const entry = createSession({
     workspacePath: opts.workspacePath,

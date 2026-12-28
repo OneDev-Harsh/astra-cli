@@ -3,6 +3,7 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import { ActionHistoryManager } from "../../session/action-history.ts";
+import { _resetSessionStoreCache } from "../../session/store.ts";
 import { ActionTracker } from "./action-tracker.ts";
 import { groupPending } from "./approval.ts";
 import { composeBeforeAfter, formatBinarySummaryCard, formatPatch } from "./diff-view.ts";
@@ -26,6 +27,7 @@ describe("binary document staging, structural diffs, and workspace safety", () =
   });
 
   afterEach(() => {
+    _resetSessionStoreCache();
     if (prevConfigDir === undefined) delete process.env.ASTRA_CONFIG_DIR;
     else process.env.ASTRA_CONFIG_DIR = prevConfigDir;
     fs.rmSync(tmpRoot, { recursive: true, force: true });

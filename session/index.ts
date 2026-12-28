@@ -32,6 +32,30 @@ export {
   buildSessionOneliner,
 } from "./session-context";
 export type { SessionContextData } from "./session-context";
+export {
+  buildSessionStartupContext,
+  compactConversationWindow,
+  buildRetrievalHint,
+} from "./context-builder";
+export type {
+  SessionStartupContextOptions,
+  CompactWindowOptions,
+  RetrievalHintOptions,
+} from "./context-builder";
+export {
+  getMemoryDb,
+  getMemoryDbPath,
+  closeMemoryDb,
+  closeAllMemoryDbs,
+  normalizeWorkspacePath,
+} from "./db";
+export {
+  consumeSkipAutoResumeFlag,
+  setSkipAutoResumeFlag,
+  getPendingResumeSessionId,
+  consumePendingResumeSessionId,
+  setPendingResumeSessionId,
+} from "./runtime-flags";
 
 // ── Session lifecycle ──────────────────────────────────────────────────────
 export {

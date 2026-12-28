@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.2.2]
+
+### Added
+
+- **Unified SQLite WAL Memory & Session Engine (`session/db.ts`, `store.ts`, `action-history.ts`)** — Replaced legacy `sessions/index.json` + per-session action JSON files + linear `actions.jsonl` scans with a single Bun-native `bun:sqlite` WAL database (`<configDir>/memory.db`) using `porter unicode61` FTS5 tables (`sessions_fts`, `action_index`, `session_actions`). Preserves 100% of `session/` exports, performs automatic one-time non-destructive import of legacy `sessions/index.json`, `<id>.json`, and `history/actions.jsonl`, and removes the 100-session eviction ceiling while preserving fast synchronous `endSession()` completion.
+- **On-Device Hybrid RAG Engine (`core/rag/`)** — Added workspace indexer & retriever (`scanner.ts`, `chunker.ts`, `embedder.ts`, `indexer.ts`, `retriever.ts`) combining FTS5 BM25 with optional local `Float32Array` vector cosine similarity via Reciprocal Rank Fusion (`RRF_K = 60`). Features unconditional fail-closed secret-file blocking, `.gitignore` + symlink-escape filtering, lazy `.docx`/`.xlsx`/`.pptx`/`.pdf` text extraction, CPU-only Ollama execution (`options: { num_gpu: 0 }`) to avoid GPU VRAM contention, and clean fallback to FTS5-only (`NoopEmbedder`) when embeddings are unconfigured or unreachable.
+- **Secret-Hardened Durable User Memory & 3-Tier Context Pipeline (`core/memory/`, `session/context-builder.ts`)** — Added structured `user_memories` (`global` & `workspace` scopes, canonical-key conflict superseding, unified memory + session recall) guarded by deterministic secret detection (`secret-filter.ts` blocking API tokens, private keys, Bearer headers, DB URLs, and env assignments), plus fixed-budget Tier 1 startup assembly (`ASTRA.md` > pinned memories > resumed transcript), Tier 2 sliding-window compaction (`compactConversationWindow()` preserving AI SDK tool-call/result pairs), and Tier 3 retrieval hints.
+- **Memory & Workspace Search Tools and CLI (`modes/agent/memory-tools.ts`, `index.ts`)** — Added compact tools `search_workspace`, `recall_memory`, and `save_memory` (retained in local `"core"` profiles; `save_memory` strictly excluded from Ask Mode and read-only multi-agent roles), `memory` & `rag` settings in `config/` and `config/astra.schema.json`, and new CLI commands `astra memory [list|add|search|forget|clear]` and `astra index [path|status|rebuild|clear]`.
+- **Verification Tests (`167` tests across `38` suites)** — Added `session/db-migration.test.ts`, `core/rag/{scanner,chunker,embedder,rag-pipeline}.test.ts`, `core/memory/memory.test.ts`, `session/context-builder.test.ts`, `modes/agent/memory-tools.test.ts`, updated `modes/ask/read-only-tools.test.ts`, and expanded `tests/cli.test.ts`.
+
+### Changed
+
+- **Non-Cascading Session Updates & Windows Handle Cleanup (`session/db.ts`, `session/runtime-flags.ts`, `session/session-manager.ts`)** — Replaced `INSERT OR REPLACE INTO sessions` with `ON CONFLICT(id) DO UPDATE SET` so session updates preserve foreign-keyed `session_actions`; added WAL `TRUNCATE` checkpoints + `closeAllMemoryDbs()` on shutdown; replaced global `as any` auto-resume flags with typed `runtime-flags.ts` helpers; and resolved `endSession`/`endMultiSession` action history paths using each session's recorded `workspacePath`.
+
+---
+
 ## [0.2.1]
 
 ### Added

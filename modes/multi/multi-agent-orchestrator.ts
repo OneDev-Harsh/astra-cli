@@ -18,7 +18,9 @@ import {
   type ToolExecutorOptions,
 } from "../agent/types";
 import type { ShellPolicyMode } from "../../config/index.ts";
+import { getConfig } from "../../config/index.ts";
 import { createAgentTools } from "../agent/agent-tools";
+import { createMemoryTools, createReadOnlyMemoryTools } from "../agent/memory-tools";
 import {
   ALL_DOCUMENT_TOOL_NAMES,
   MUTATING_DOCUMENT_TOOL_NAMES,
@@ -31,6 +33,7 @@ import { ToolLoopAgent, stepCountIs } from "ai";
 import { getAgentModel, getMultiRetryConfig } from "../../ai";
 import { withRetry } from "../../core/retry";
 import { ProjectContextLoader } from "../../session/project-context";
+import { buildRetrievalHint } from "../../session";
 import chalk from "chalk";
 import type { LanguageModelUsage } from "../../tui/spinner";
 
@@ -64,11 +67,12 @@ export function selectRoleTools(
     }
   }
 
-  // Defense-in-depth: never expose mutating doc tools on read-only roles
+  // Defense-in-depth: never expose mutating doc or memory-write tools on read-only roles
   if (agentConfig.role === "researcher" || agentConfig.role === "reviewer" || agentConfig.role === "coordinator") {
     for (const mutName of MUTATING_DOCUMENT_TOOL_NAMES) {
       delete filtered[mutName];
     }
+    delete filtered["save_memory"];
   }
 
   return filtered;
@@ -116,6 +120,8 @@ function getToolDetailsString(toolName: string, input: any): string {
     case "run_test_file":
       return targetPath ? `testing ${chalk.cyan(targetPath)}` : "";
     case "session_search":
+    case "search_workspace":
+    case "recall_memory":
     case "web_search":
       return input.query ? `searching for ${chalk.italic(`"${input.query}"`)}` : "";
     case "fetch_url":
@@ -376,18 +382,28 @@ export class MultiAgentOrchestrator {
     this.trackers.set(agentConfig.id, tracker);
     this.executors.set(agentConfig.id, executor);
 
+    const appCfg = getConfig();
     const docTools =
       agentConfig.role === "implementer" || agentConfig.role === "custom"
         ? createDocumentTools(executor)
         : createReadOnlyDocumentTools(executor);
+    const memoryTools =
+      agentConfig.role === "implementer" || agentConfig.role === "custom"
+        ? createMemoryTools(defaultAgentConfig().codebasePath, { config: appCfg })
+        : createReadOnlyMemoryTools(defaultAgentConfig().codebasePath, { config: appCfg });
     const allTools = {
       ...createAgentTools(executor),
       ...docTools,
+      ...memoryTools,
     };
     const tools = this._filterToolsForAgent(allTools, agentConfig);
     const model = await this._getModelForAgent(agentConfig);
     const workspaceRoot = defaultAgentConfig().codebasePath;
     const projectContext = ProjectContextLoader.findAndReadContext(workspaceRoot);
+    const isReadOnlyRole =
+      agentConfig.role === "researcher" ||
+      agentConfig.role === "reviewer" ||
+      agentConfig.role === "coordinator";
 
     const agent = new ToolLoopAgent({
       model,
@@ -397,6 +413,11 @@ export class MultiAgentOrchestrator {
         projectContext ? ProjectContextLoader.injectContextBlock(projectContext) : "",
         this._buildSystemPrompt(agentConfig),
         `Workspace root: ${workspaceRoot}`,
+        buildRetrievalHint({
+          hasRag: (appCfg.rag?.enabled ?? true) && ("search_workspace" in tools),
+          hasMemory: (appCfg.memory?.enabled ?? true) && ("recall_memory" in tools),
+          isReadOnly: isReadOnlyRole || !("save_memory" in tools),
+        }),
       ]
         .filter(Boolean)
         .join("\n"),

@@ -24,12 +24,15 @@ import {
 } from "../stream-helpers.ts";
 import {
     beginSession,
+    buildRetrievalHint,
     endSession,
     markSessionInterrupted,
     recordUserMessage,
     recordAgentMessage,
     flushSessionStore,
 } from "../../session";
+import { getConfig } from "../../config/index.ts";
+import { createMemoryTools } from "../agent/memory-tools";
 import { createSessionTools } from "../../session/session-tools";
 import { promptToRetryAiCall } from "../../ai/retry-prompt";
 import { logAndContinue } from "../../core/logger";
@@ -298,6 +301,7 @@ export async function runPlanMode(preCapturedGoal?: string): Promise<void> {
         }
 
         const resolvedConfig = resolveProviderConfigSafe();
+        const appCfg = getConfig();
         const isBrowserRequest = isBrowserAutomationRequest(plan.goal);
         const isDocRequest = isDocumentRequest(plan.goal);
         const includeBrowserTools =
@@ -323,6 +327,7 @@ export async function runPlanMode(preCapturedGoal?: string): Promise<void> {
                   })
                 : {}),
             ...createWebTools(tracker),
+            ...createMemoryTools(config.codebasePath, { sessionId: sessionEntry.id, config: appCfg }),
             ...createSessionTools(config.codebasePath),
             ...dynamicMcpTools,
             ...(includeBrowserTools ? createNativeBrowserTools() : {}),
@@ -340,6 +345,11 @@ export async function runPlanMode(preCapturedGoal?: string): Promise<void> {
             "All mutations are staged until approval.",
             includeBrowserTools ? BROWSER_AUTOMATION_INSTRUCTION : "",
             includeDocTools ? DOCUMENT_AUTOMATION_INSTRUCTION : "",
+            buildRetrievalHint({
+                hasRag: appCfg.rag?.enabled ?? true,
+                hasMemory: appCfg.memory?.enabled ?? true,
+                isReadOnly: false,
+            }),
             customAstraInstruction,
         ]
             .filter(Boolean)

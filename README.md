@@ -53,6 +53,7 @@ $ astra "fix the session race condition and verify tests"
 | **Local-First & Cloud-Ready** | First-class support for **Ollama**, **Unsloth**, **llama.cpp**, **LM Studio**, and **vLLM** via `@ai-sdk/openai-compatible`, alongside **OpenRouter** and built-in **Sandbox Mode**. |
 | **Bun-Native CDP Browser Control** | 26 built-in cross-platform browser automation tools (`chrome` / `msedge` / Chromium over WebSocket CDP) for navigation, DOM snapshots, clicking, typing, form fills, JS eval, and screenshots — auto-attached on demand even in lightweight local profiles. |
 | **MCP + Skills Native** | Connects stdio MCP servers from `~/.astra/mcp.json` & `.astra/mcp-config.json`, loads workspace `ASTRA.md` rules automatically, and discovers `SKILL.md` skills across Astra, Cursor, and Claude directories. |
+| **Local-First RAG & Durable Memory** | Unified `bun:sqlite` WAL database (`memory.db`) indexing code/docs into FTS5 + optional CPU-only embeddings (`search_workspace`), paired with secret-filtered persistent user memories (`recall_memory`, `save_memory`) and unbounded session history. |
 | **Multi-Agent Teams** | Orchestrates 5 topologies (**Sequential**, **Parallel**, **Hierarchical**, **Collaborative**, **DAG**) across 6 built-in templates and per-agent model overrides. |
 | **Snappy Streaming Terminal** | ANSI-safe live text & reasoning streaming (`<think>` extraction), token/s telemetry, loop detection, fast local session summaries, and instant exit cleanup. |
 
@@ -247,6 +248,10 @@ astra profile list                 # Show saved profiles and active provider
 astra profile use <name>           # Switch active profile (also accepts 'openrouter' / 'sandbox')
 astra profile remove <name>        # Remove a profile from ~/.astra/astra.json
 
+# Durable Memory & Workspace RAG Index
+astra memory [list|add|search|forget|clear]  # Manage secret-filtered persistent user memories
+astra index [path|status|rebuild|clear]      # Build & inspect on-device Hybrid RAG workspace index
+
 # Setup, Sandbox & Utilities
 astra wakeup                       # Interactive ASCII banner & interrupted session resume check
 astra setup                        # Top-level setup wizard (Local LLM / OpenRouter / Sandbox)
@@ -315,7 +320,7 @@ Provider resolution follows strict 5-tier precedence: **CLI flags** → **Shell 
 | `~/.astra/.env` | Secrets (`OPENROUTER_API_KEY`, `ASTRA_LOCAL_API_KEY`, `FIRECRAWL_API_KEY`) |
 | `~/.astra/astra.json` & `./astra.json[c]` | Global & workspace layered JSON/JSONC configuration |
 | `~/.astra/mcp.json` & `.astra/mcp-config.json` | Global & project stdio MCP server definitions |
-| `~/.astra/sessions/` & `~/.astra/history/actions.jsonl` | Persisted sessions (debounced cache + exit flush) & JSONL action log |
+| `~/.astra/memory.db` & `~/.astra/history/actions.jsonl` | Unified SQLite WAL database (sessions, FTS5 search, RAG chunks, durable `user_memories`) + append-only action log |
 | `~/.astra/.secure/sandbox.enc` | AES-256-GCM fallback sandbox credentials (when `keytar` OS keychain unavailable) |
 | `~/.astra/logs/astra.log` | Rotating error logger (5 MiB max, 3 backups) |
 
@@ -331,13 +336,14 @@ Provider resolution follows strict 5-tier precedence: **CLI flags** → **Shell 
 
 ---
 
-## Tool Catalog (75+ Tools)
+## Tool Catalog (80+ Tools)
 
 <details>
-<summary>Inspect all built-in tools (File System, Documents, Shell, Git, UI, Web, Browser, Session &amp; MCP)</summary>
+<summary>Inspect all built-in tools (File System, Documents, Memory/RAG, Shell, Git, UI, Web, Browser, Session &amp; MCP)</summary>
 
 - **File System (13)**: `read_file`, `read_multiple_files`, `create_file`, `modify_file`, `replace_in_file` (`replaceAll`), `append_to_file`, `insert_at_line`, `delete_file`, `create_folder`, `list_files`, `search_files`, `grep`, `analyze_codebase`
 - **Native Documents — DOCX, XLSX, PPTX, PDF (10)**: `inspect_document`, `read_document`, `create_word_doc`, `edit_word_doc`, `create_excel_workbook`, `edit_excel_workbook`, `create_presentation`, `edit_presentation`, `create_pdf_doc`, `edit_pdf_doc`
+- **Hybrid RAG & User Memory (3)**: `search_workspace`, `recall_memory`, `save_memory` *(read-only Ask Mode omits `save_memory`)*
 - **Shell & Testing (7)**: `run_command`, `run_background_command`, `execute_shell` (queued), `run_tests`, `run_test_file`, `lint_project`, `format_project`
 - **Git & Project (7)**: `git_status`, `git_diff`, `git_log`, `read_package_json`, `detect_framework`, `query_global_design_system`, `fetch_premium_ui_component` (`shadcn/ui`)
 - **Web, Planning, Staging, Skills & Session (12)**: `web_search`, `web_crawl`, `fetch_url`, `create_plan`, `get_plan`, `show_pending_changes`, `discard_changes`, `list_skills`, `read_skill`, `session_status`, `session_search`, `session_resume_context`
@@ -366,7 +372,7 @@ astra -m multi "Find all TODOs, resolve safe cleanups with minimal edits, and ve
 ## Development & Architecture
 
 ```bash
-bun test              # 138 tests across 30 suites
+bun test              # 167 tests across 38 suites
 bun run typecheck     # Strict TypeScript check (`tsc --noEmit`)
 bun run build         # Bundle entrypoint into dist/ (`--target bun --packages external`)
 ```
@@ -384,9 +390,9 @@ astrabot/
 ├── bin/astra                # Executable entrypoint (#!/usr/bin/env bun)
 ├── ai/                      # Registry, OpenRouter, Sandbox & Local OpenAI-compatible adapters
 ├── config/                  # 5-tier JSON/JSONC loader, {env:}/{file:} vars & schema validation
-├── core/                    # Rotating error logger, retry engine & pure-JS document engines (DOCX/XLSX/PPTX/PDF)
-├── modes/                   # auto, agent (overlay, shell-policy, CDP browser, document tools), ask, plan, multi, mcp & setup
-├── session/                 # Store, debounced cache, JSONL action history & ASTRA.md loader
+├── core/                    # Rotating logger, retry engine, document engines, Hybrid RAG & secret-safe memory
+├── modes/                   # auto, agent (overlay, shell-policy, CDP browser, document & memory tools), ask, plan, multi, mcp & setup
+├── session/                 # SQLite WAL engine (`memory.db`), 3-tier context builder, action history & ASTRA.md loader
 ├── tui/                     # ANSI-safe streaming spinner, terminal markdown & wakeup banner
 ├── .skills/                 # Built-in SKILL.md playbooks
 ├── game/                    # 6 HTML canvas arcade mini-games (`astra play`)
@@ -408,7 +414,7 @@ Core dependencies: `ai` (`^6.0.209`), `@openrouter/ai-sdk-provider`, `@ai-sdk/op
 - [x] Native Word (`.docx`), Excel (`.xlsx`), PowerPoint (`.pptx`) & PDF (`.pdf`) creation, inspection & surgical editing
 - [x] Bun-native CDP browser automation (26 tools, auto-attached on demand for local models)
 - [x] Model Context Protocol (MCP v2) & Skills system
-- [x] Persistent sessions, cross-session JSONL action history & workspace `ASTRA.md` memory
+- [x] Persistent sessions, cross-session SQLite/JSONL action history, Hybrid RAG (`search_workspace`), durable secret-filtered `user_memories`, & workspace `ASTRA.md` context pipeline
 - [ ] Telegram mode
 - [ ] Undo/redo replay from `actions.jsonl`
 - [ ] Per-mode tool allowlists & per-mode default model routing

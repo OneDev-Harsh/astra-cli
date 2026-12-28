@@ -71,6 +71,8 @@ export class WorkflowBuilder {
         "read_skill",
         "list_skills",
         "show_pending_changes",
+        "search_workspace",
+        "recall_memory",
       ],
     });
   }
@@ -117,6 +119,9 @@ export class WorkflowBuilder {
         "detect_framework",
         "read_package_json",
         "show_pending_changes",
+        "search_workspace",
+        "recall_memory",
+        "save_memory",
       ],
     });
   }
@@ -153,6 +158,8 @@ export class WorkflowBuilder {
         "lint_project",
         "detect_framework",
         "show_pending_changes",
+        "search_workspace",
+        "recall_memory",
       ],
     });
   }
@@ -183,6 +190,8 @@ export class WorkflowBuilder {
         "detect_framework",
         "create_plan",
         "get_plan",
+        "search_workspace",
+        "recall_memory",
       ],
     });
   }

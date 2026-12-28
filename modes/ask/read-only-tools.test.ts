@@ -52,6 +52,8 @@ describe("modes/ask read-only tool allowlist", () => {
       "session_search",
       "inspect_document",
       "read_document",
+      "search_workspace",
+      "recall_memory",
     ];
     for (const toolName of expectedAllowed) {
       expect(names.has(toolName)).toBe(true);
@@ -82,6 +84,7 @@ describe("modes/ask read-only tool allowlist", () => {
       "edit_presentation",
       "create_pdf_doc",
       "edit_pdf_doc",
+      "save_memory",
     ];
     for (const blocked of forbiddenTools) {
       expect(names.has(blocked)).toBe(false);

@@ -45,6 +45,8 @@ describe("Astra CLI Integration Smoke Tests", () => {
         expect(output).toContain("local");
         expect(output).toContain("doctor");
         expect(output).toContain("profile");
+        expect(output).toContain("memory");
+        expect(output).toContain("index");
         expect(output).toContain("--profile");
         expect(output).toContain("--provider");
         expect(output).toContain("--model");
@@ -52,4 +54,36 @@ describe("Astra CLI Integration Smoke Tests", () => {
         expect(output).toContain("--no-think");
         expect(output).toContain("--tool-profile");
     }, 15_000);
+
+    test("memory and index CLI subcommands work cleanly and exit with zero leaks", () => {
+        const memHelp = execSync("bun --no-env-file index.ts memory --help", ENV_OPTS).toString();
+        expect(memHelp).toContain("list");
+        expect(memHelp).toContain("add");
+        expect(memHelp).toContain("search");
+        expect(memHelp).toContain("forget");
+        expect(memHelp).toContain("clear");
+
+        const idxHelp = execSync("bun --no-env-file index.ts index --help", ENV_OPTS).toString();
+        expect(idxHelp).toContain("status");
+        expect(idxHelp).toContain("rebuild");
+        expect(idxHelp).toContain("clear");
+
+        const addOut = execSync(
+            'bun --no-env-file index.ts memory add cli-style "Prefer TypeScript strict checks" --category preference --scope workspace',
+            ENV_OPTS,
+        ).toString();
+        expect(addOut).toContain("Saved");
+
+        const listOut = execSync("bun --no-env-file index.ts memory list", ENV_OPTS).toString();
+        expect(listOut).toContain("cli-style");
+
+        const searchOut = execSync('bun --no-env-file index.ts memory search "TypeScript strict"', ENV_OPTS).toString();
+        expect(searchOut).toContain("cli-style");
+
+        const forgetOut = execSync("bun --no-env-file index.ts memory forget cli-style", ENV_OPTS).toString();
+        expect(forgetOut).toContain("Removed 1");
+
+        const statusOut = execSync("bun --no-env-file index.ts index status", ENV_OPTS).toString();
+        expect(statusOut).toContain("Workspace RAG Status");
+    }, 20_000);
 });

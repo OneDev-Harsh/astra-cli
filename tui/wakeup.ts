@@ -4,6 +4,7 @@ import figlet from "figlet";
 import { getEnv, isLocalProvider, resolveProviderConfigSafe } from "../ai";
 import { runCliMode } from "../modes/cli";
 import { getResumableSession, formatSessionLine } from "../session";
+import { setPendingResumeSessionId, setSkipAutoResumeFlag } from "../session/runtime-flags";
 import { withSpinner } from "./spinner"; // Custom high-fidelity spinner
 import pkg from "../package.json" with { type: "json" };
 
@@ -214,14 +215,14 @@ export async function runWakeup() {
             });
             
             if (!isCancel(resume) && resume) {
-                delete (globalThis as any).__ASTRA_SKIP_AUTO_RESUME__;
-                (globalThis as any).__ASTRA_RESUME_SESSION__ = recent.id;
+                setSkipAutoResumeFlag(false);
+                setPendingResumeSessionId(recent.id);
                 console.log(`\n  ${C.dim("› Re-attaching to execution context...")}\n`);
                 await runCliMode();
                 continue;
             }
-            delete (globalThis as any).__ASTRA_RESUME_SESSION__;
-            (globalThis as any).__ASTRA_SKIP_AUTO_RESUME__ = true;
+            setPendingResumeSessionId(undefined);
+            setSkipAutoResumeFlag(true);
             console.log(); // Spacing if rejected
         }
 

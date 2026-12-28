@@ -88,7 +88,7 @@ export function buildContextSummary(
   }
   parts.push("");
 
-  // ── Summary (LLM-generated)
+  // ── Summary (fast local summary)
   if (entry.summary) {
     parts.push("What happened:");
     parts.push(`  ${entry.summary}`);

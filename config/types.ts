@@ -54,9 +54,46 @@ export type ThinkingMode = "auto" | "on" | "off";
 
 export type ShellPolicyMode = "ask" | "allow-readonly" | "allow-all";
 
+export type RagDevice = "cpu" | "auto";
+export type RagEmbeddingProvider = "none" | "ollama" | "openai-compatible";
+
 export interface SafetyConfig {
   /** Shell execution policy for run_command / run_background_command. */
   shellPolicy?: ShellPolicyMode;
+}
+
+export interface MemoryConfig {
+  /** Enable durable structured user memory & pinned recall. Default: true. */
+  enabled?: boolean;
+  /** Token budget cap for pinned user memories injected into system prompts. Default: 350. */
+  maxPromptTokens?: number;
+  /** Include global user memories alongside workspace-scoped memories. Default: true. */
+  includeGlobal?: boolean;
+}
+
+export interface RagEmbeddingConfig {
+  provider: RagEmbeddingProvider;
+  model?: string;
+  baseUrl?: string;
+  apiKey?: string;
+  /** Default "cpu" runs Ollama embeddings on RAM (`num_gpu: 0`) so GPU VRAM stays free for LLM inference. */
+  device?: RagDevice;
+  timeoutMs?: number;
+}
+
+export interface RagConfig {
+  /** Enable local hybrid workspace indexing & `search_workspace`. Default: true. */
+  enabled?: boolean;
+  /** Automatically index workspace on first `search_workspace` call when empty. Default: true. */
+  autoIndex?: boolean;
+  /** Maximum text file size indexed (bytes). Default: 524288 (512 KB). */
+  maxFileSizeBytes?: number;
+  /** Additional local directory paths to include in workspace search index. */
+  extraPaths?: string[];
+  /** Additional glob/basename exclude patterns. */
+  exclude?: string[];
+  /** Optional local/compatible embedding model configuration (defaults to FTS5 BM25 only). */
+  embedding?: RagEmbeddingConfig;
 }
 
 export interface LocalProviderConfig {
@@ -246,6 +283,10 @@ export interface AstraConfig {
   skillsDirs?: string[];
   /** Runtime safety guardrails (shell execution policy). */
   safety?: SafetyConfig;
+  /** Durable SQLite user memory settings. */
+  memory?: MemoryConfig;
+  /** On-device Hybrid RAG workspace indexing settings. */
+  rag?: RagConfig;
   experimental?: Record<string, unknown>;
 }
 
@@ -260,5 +301,22 @@ export const DEFAULT_CONFIG: AstraConfig = {
   },
   safety: {
     shellPolicy: "ask",
+  },
+  memory: {
+    enabled: true,
+    maxPromptTokens: 350,
+    includeGlobal: true,
+  },
+  rag: {
+    enabled: true,
+    autoIndex: true,
+    maxFileSizeBytes: 512 * 1024,
+    extraPaths: [],
+    exclude: [],
+    embedding: {
+      provider: "none",
+      device: "cpu",
+      timeoutMs: 8000,
+    },
   },
 };

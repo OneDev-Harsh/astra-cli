@@ -1,0 +1,22 @@
+export { containsSecret, detectSecret, type SecretDetectionResult } from "./secret-filter.ts";
+export {
+  MemoryManager,
+  MemorySecretError,
+  VALID_MEMORY_CATEGORIES,
+  VALID_MEMORY_SCOPES,
+  canonicalizeMemoryKey,
+  clearMemories,
+  forgetMemory,
+  getPinnedMemories,
+  listMemories,
+  recallMemories,
+  saveMemory,
+  type MemoryCategory,
+  type MemoryScope,
+  type MemoryStatus,
+  type RecallMemoriesResult,
+  type RecalledMemoryHit,
+  type SaveMemoryInput,
+  type SaveMemoryResult,
+  type UserMemoryRecord,
+} from "./memory-manager.ts";

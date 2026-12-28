@@ -7,6 +7,7 @@ import { ToolExecutor } from "./tool-executor";
 import { defaultAgentConfig } from "./types";
 import { createAgentTools } from "./agent-tools";
 import { ActionHistoryManager } from "../../session/action-history";
+import { _resetSessionStoreCache } from "../../session/store";
 
 describe("ToolExecutor staging, safety, and tools", () => {
     let tmpDir: string;
@@ -27,6 +28,7 @@ describe("ToolExecutor staging, safety, and tools", () => {
     });
 
     afterEach(async () => {
+        _resetSessionStoreCache();
         // Detached background child on Windows may hold tmpDir as cwd briefly after exiting
         for (let attempt = 0; attempt < 15; attempt++) {
             try {

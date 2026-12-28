@@ -3,6 +3,7 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import type { ResolvedProviderConfig } from "../../ai/index.ts";
+import { _resetSessionStoreCache } from "../../session/store.ts";
 import { createAskTools } from "../ask/orchestrator.ts";
 import { getFastPathIntent } from "../auto.ts";
 import { selectRoleTools } from "../multi/multi-agent-orchestrator.ts";
@@ -34,6 +35,7 @@ describe("modes/agent document-tools, isolation, and on-demand routing", () => {
   });
 
   afterEach(() => {
+    _resetSessionStoreCache();
     if (prevConfigDir === undefined) delete process.env.ASTRA_CONFIG_DIR;
     else process.env.ASTRA_CONFIG_DIR = prevConfigDir;
     fs.rmSync(tmpRoot, { recursive: true, force: true });

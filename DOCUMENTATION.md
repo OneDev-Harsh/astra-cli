@@ -1,6 +1,6 @@
 # Astra CLI — Complete Technical Documentation
 
-> **Version:** 0.2.0
+> **Version:** 0.2.2
 > **Runtime:** Bun (>=1.0.0)
 > **License:** MIT
 > **Package name:** `astrabot`
@@ -25,7 +25,7 @@
 7. [Tool System — Complete Reference](#7-tool-system--complete-reference)
 8. [Staging & Approval Pipeline](#8-staging--approval-pipeline)
 9. [Action Tracking System](#9-action-tracking-system)
-10. [Session Management](#10-session-management)
+10. [Session Management, Memory & Hybrid RAG](#10-session-management-memory--hybrid-rag)
 11. [Multi-Agent Orchestration](#11-multi-agent-orchestration)
 12. [Sandbox Mode & Secure Storage](#12-sandbox-mode--secure-storage)
 13. [Skills System](#13-skills-system)
@@ -57,7 +57,8 @@ A standalone **arcade** with 6 mini-games (HTML canvas) is also included.
 ## 2. Feature Overview
 
 - **Five interaction modes** — Auto, Agent, Ask, Plan, and Multi-Agent
-- **75+ built-in tools** — 39 core/dev/UI/web/MCP tools, 10 native document tools (`.docx`/`.xlsx`/`.pptx`/`.pdf`), 26 Bun-native CDP browser automation tools, 3 session tools, `web_crawl`, plus dynamically registered MCP server tools
+- **80+ built-in tools** — 39 core/dev/UI/web/MCP tools, 10 native document tools (`.docx`/`.xlsx`/`.pptx`/`.pdf`), 3 Hybrid RAG & user memory tools (`search_workspace`, `recall_memory`, `save_memory`), 26 Bun-native CDP browser automation tools, 3 session tools, `web_crawl`, plus dynamically registered MCP server tools
+- **Unified SQLite WAL Memory & On-Device Hybrid RAG (`session/db.ts`, `core/rag/`, `core/memory/`)** — Single `bun:sqlite` WAL database (`<configDir>/memory.db`) with `porter unicode61` FTS5 tables (`sessions_fts`, `file_chunks_fts`, `user_memories_fts`), automatic one-time migration from legacy JSON stores, fail-closed secret scanning and secret filtering, optional CPU-only Ollama embeddings (`num_gpu: 0`) via RRF fusion, and a 3-tier token-budget context pipeline (`context-builder.ts`)
 - **Native Office & PDF Engines (`core/documents/`)** — Pure-JS/TS in-memory creation, inspection, paginated reading, and lossless surgical editing for Word (`.docx`), Excel (`.xlsx`), PowerPoint (`.pptx`), and PDF (`.pdf`) via lazy `await import(...)` loaders (zero cold-start tax)
 - **Browser Automation via Bun-Native CDP (`cdp-browser.ts`)** — Singleton Chromium/Chrome/Edge controller (`browser-service.ts`) with 26 tools (navigation, history, clicking, typing, form filling, key presses, waiting, scrolling, viewport sizing, page snapshots, HTML extraction, workspace-confined screenshots, tab lifecycle, and JS evaluation)
 - **Model Context Protocol (MCP) Support** — Async `@ai-sdk/mcp` v2 client connecting stdio MCP servers merged from `~/.astra/mcp.json` and `.astra/mcp-config.json`, with 60s tool timeout protection and fast-fail on missing binaries
@@ -273,6 +274,16 @@ astra [-a | --auto] [-m <mode> | --mode <mode>] [--profile <name>] [--provider <
 - `astra profile use <name>` — Switches active profile (also supports `"openrouter"` and `"sandbox"`)
 - `astra profile remove <name>` — Removes a saved profile cleanly
 
+### `astra memory` & `astra index`
+
+- `astra memory [list]` (`--scope <global|workspace>`, `--category <cat>`) — Lists durable memories for the active workspace and global scope.
+- `astra memory add <key> <content>` (`--category <cat>`, `--scope <scope>`) — Persists a durable fact/preference cleanly after running deterministic secret detection.
+- `astra memory search <query>` — Searches saved memories and related historical sessions.
+- `astra memory forget <idOrKey>` — Marks matching active memories deleted and removes them from FTS5.
+- `astra memory clear` (`--scope <scope>`, `-y, --yes`) — Clears saved memories (requires `--yes` in non-interactive shells).
+- `astra index [targetPath]` (`--rebuild`) — Incrementally indexes workspace files and supported documents into `memory.db` (FTS5 + optional CPU embeddings).
+- `astra index status|rebuild|clear [targetPath]` — Inspects chunk/vector counts, rebuilds from scratch, or clears a workspace index.
+
 ### `astra wakeup`
 
 Displays the animated ASCII banner (including active provider + model summary) and presents a top-level mode selection:
@@ -420,6 +431,9 @@ Read-only Q&A interface.
 | `edit_presentation` | Losslessly edit `.pptx` slides, split-run text, speaker notes, order, delete & append | ✅ |
 | `create_pdf_doc` | Stage creation of a multi-page `.pdf` via `pdf-lib` or self-contained CDP HTML-to-PDF | ✅ |
 | `edit_pdf_doc` | Merge, extract, reorder, rotate, delete, watermark/overlay, or fill/flatten PDF AcroForms | ✅ |
+| `search_workspace` | Search indexed code & document chunks via Hybrid FTS5 BM25 + CPU vector RRF | ❌ |
+| `recall_memory` | Recall durable `user_memories` and related historical sessions | ❌ |
+| `save_memory` | Save durable user preference, constraint, workflow, or architecture note (secret-filtered; omitted in Ask Mode & read-only roles) | 💾 Memory DB |
 | `git_status` | `git status --short` | ❌ |
 | `git_diff` | `git diff` (optionally staged) | ❌ |
 | `git_log` | `git log --oneline` | ❌ |
@@ -602,70 +616,29 @@ interface ActionLog {
 
 ---
 
-## 10. Session Management
+## 10. Session Management, Memory & Hybrid RAG
 
-### Storage
+### SQLite WAL Storage (`session/db.ts`, `session/store.ts`)
 
-**File:** `session/store.ts`
+Sessions, session action logs, indexed workspace chunks, and distilled user memories live in a unified `bun:sqlite` WAL-mode database at `<configDir>/memory.db` (resolved dynamically via `getConfigDir()` / `ASTRA_CONFIG_DIR`). On first open, Astra automatically imports any existing legacy `~/.astra/sessions/index.json`, `<id>.json`, and `~/.astra/history/actions.jsonl` records non-destructively once (leaving legacy JSON files untouched as backups) and enforces no 100-session eviction cap. `sessions_fts` (`porter unicode61`) powers ranked keyword search with SQL filtering.
 
-Sessions stored in `~/.astra/sessions/index.json` with atomic writes (temp file + rename).
+### 3-Tier Token-Budget Context Pipeline (`session/context-builder.ts`)
 
-```typescript
-interface SessionStoreIndex {
-    version: number          // currently 2
-    sessions: SessionEntry[]
-    maxSessions: number      // 100
-}
-```
+1. **Tier 1 (`buildSessionStartupContext`)** — Packs `ASTRA.md` project instructions first, top pinned durable `user_memories` (capped to `memory.maxPromptTokens`, default `350` tokens), and resumed session transcript context proportionally.
+2. **Tier 2 (`compactConversationWindow`)** — Preserves the system prompt and recent conversation turns verbatim while compacting older turns into a single `<session_working_state>` recap without splitting AI SDK tool-call/result pairs.
+3. **Tier 3 (`buildRetrievalHint`)** — Appends concise guidance encouraging `search_workspace` and `recall_memory` before broad manual scans.
 
-### Cache Layer
+### Durable User Memory & Secret Filter (`core/memory/`)
 
-**File:** `session/session-cache.ts`
+- **`secret-filter.ts`** — Deterministically blocks API keys (`sk-or-v1-`, `sk-`, `ghp_`, `AKIA`, `AIza`, `fc-`, `hf_`, `npm_`, `pypi-`, Slack tokens), PEM private keys, `Bearer` headers, credentialed database URLs, and sensitive env assignments before persistence (`MemorySecretError`).
+- **`memory-manager.ts`** — Manages `global` and `workspace` memories (`preference`, `workflow`, `architecture`, `tech_stack`, `constraint`, `fact`), canonicalizes keys to kebab-case, supersedes conflicting older entries in-place while removing stale FTS rows, and isolates workspace queries cleanly.
 
-- Reads served from memory (no file I/O) when clean
-- Writes batched with 500ms debounce
-- LRU entry cache for O(1) lookups by session ID
-- `flushSync()` for critical shutdown paths
-- Singleton via `getSessionStoreCache()`
+### On-Device Hybrid RAG (`core/rag/`)
 
-### Session Entry Schema
-
-```typescript
-interface SessionEntry {
-    id: string               // "sess_m5k2x3_abc123"
-    workspacePath: string
-    mode: 'agent' | 'ask' | 'plan' | 'multi' | 'auto'
-    status: 'active' | 'completed' | 'interrupted'
-    summary: string          // Fast local summary
-    lastGoal: string
-    allGoals: string[]
-    touchedFiles: string[]
-    appliedActions: number
-    rejectedActions: number
-    createdAt: string
-    updatedAt: string
-    previousSessionId?: string
-    transcript?: TranscriptMessage[]  // capped at 60
-    pendingTasks?: string[]
-    lastAgentResponse?: string  // truncated to 2000 chars
-}
-```
-
-### Session Lifecycle
-
-1. **Begin** — creates entry with `status: "active"`; loads prior context if resuming
-2. **Active** — agent performs work, actions & transcript turns accumulate
-3. **End** — collects touched files, counts actions, generates a fast local summary synchronously, sets `status: "completed"`, syncs history, and calls `flushSessionStore()` on mode exit so control returns immediately
-4. **Interrupt** — sets `status: "interrupted"`, all state preserved
-5. **Resume** — on wakeup, interrupted sessions offered for resumption (bypassable via `__ASTRA_SKIP_AUTO_RESUME__`)
-
-### Session Tools
-
-| Tool | Description |
-|------|-------------|
-| `session_status` | Optional `limit` (1–20, default 5). Shows recent sessions with ID, summary, pending tasks. |
-| `session_search` | Search by keyword across `lastGoal`, `summary`, `touchedFiles`, `allGoals`. |
-| `session_resume_context` | Takes `session_id` and optional `transcript_turns` (1–30, default 10). Returns full resumption context. |
+- **`scanner.ts`** — Scans `workspacePath` + `rag.extraPaths`, honors nested `.gitignore` and realpath symlink boundaries, skips binary blobs and lockfiles, unconditionally blocks secret files (`.env*` except `.env.example`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, `*credentials*`, `*secret*`, `auth.json`, `memory.db*`), and lazily extracts `.pdf`/`.docx`/`.xlsx`/`.pptx` text via `core/documents/`.
+- **`chunker.ts`** — Produces structure-aware overlapping chunks (~1,600 chars, 5-line overlap) tracking 1-based line numbers and code/heading symbol hints.
+- **`embedder.ts`** — Supports `NoopEmbedder` (pure FTS5 BM25 zero-dependency fallback), `OllamaEmbedder` (defaulting `options: { num_gpu: 0 }` for CPU execution so 8 GB GPU VRAM stays free for inference), and `OpenAICompatibleEmbedder`, degrading silently on connection refusal/timeout.
+- **`indexer.ts` & `retriever.ts`** — Performs incremental `mtime_ms`/`size_bytes`/`sha256` updates with explicit FTS5 virtual-table synchronization and Reciprocal Rank Fusion (`RRF_K = 60`).
 
 ---
 
@@ -899,6 +872,20 @@ astrabot/
 │   │   ├── pptx-engine.ts          # PowerPoint 16:9 deck create / inspect / read / edit
 │   │   ├── pdf-engine.ts           # PDF structured / CDP HTML create, inspect & edit
 │   │   └── *.test.ts               # Document engine & OOXML safety unit tests
+│   ├── rag/                        # On-device Hybrid RAG (FTS5 BM25 + optional CPU embeddings)
+│   │   ├── index.ts                # Public RAG exports
+│   │   ├── types.ts                # Config, chunk, embedder & search result types
+│   │   ├── scanner.ts              # Fail-closed secret scanner, .gitignore & lazy doc extractor
+│   │   ├── chunker.ts              # Structure-aware overlapping code/markdown chunker
+│   │   ├── embedder.ts             # CPU-first Ollama (`num_gpu: 0`), OpenAI-compat & Noop fallback
+│   │   ├── indexer.ts              # Incremental workspace indexer w/ FTS5 sync
+│   │   ├── retriever.ts            # Hybrid RRF retriever & bounded formatter
+│   │   └── *.test.ts               # Scanner, chunker, embedder & pipeline tests
+│   ├── memory/                     # Secret-hardened durable user memory (`user_memories`)
+│   │   ├── index.ts                # Public memory exports
+│   │   ├── secret-filter.ts        # Fail-closed API token, PEM & password blocker
+│   │   ├── memory-manager.ts       # Canonical-key superseding & unified recall
+│   │   └── memory.test.ts          # Secret filter, isolation & recall tests
 │   └── retry/                      # Retry engine
 │       ├── index.ts                # Re-exports
 │       ├── retry-config.ts         # ErrorCategory, RetryConfig, presets
@@ -925,6 +912,7 @@ astrabot/
 │   │   ├── action-tracker.ts       # Append-only action log
 │   │   ├── agent-tools.ts          # 39 Vercel AI SDK tools
 │   │   ├── document-tools.ts       # 10 lazy-imported Office/PDF AI SDK tools
+│   │   ├── memory-tools.ts         # Compact search_workspace, recall_memory & save_memory tools
 │   │   ├── shell-policy.ts         # Fail-closed shell command classifier & precedence
 │   │   ├── cdp-browser.ts          # Bun-native WebSocket CDP driver (CdpConnection, CdpPage, CdpLocator)
 │   │   ├── browser-service.ts      # Chromium/Chrome/Edge CDP browser lifecycle manager
@@ -955,15 +943,19 @@ astrabot/
 │       ├── orchestrator.ts         # AI workflow designer + execution
 │       └── multi-agent-orchestrator.test.ts
 │
-├── session/                        # Session management
+├── session/                        # Session management & SQLite WAL engine
 │   ├── index.ts                    # Re-exports
-│   ├── store.ts                    # JSON file store (atomic writes)
+│   ├── db.ts                       # bun:sqlite WAL connection pool, FTS5 schemas & legacy migration
+│   ├── store.ts                    # SQLite-backed session store & FTS5 search
+│   ├── runtime-flags.ts            # Typed auto-resume flag helpers
+│   ├── context-builder.ts          # 3-tier token-budget startup & window compaction pipeline
 │   ├── session-manager.ts          # Lifecycle & auto-resume
 │   ├── session-context.ts          # Context summary for resumption
 │   ├── session-tools.ts            # session_status, search, resume
-│   ├── session-cache.ts            # In-memory cache (debounced writes)
-│   ├── action-history.ts           # Persistent cross-session action log
-│   └── project-context.ts          # Workspace ASTRA.md context loader
+│   ├── session-cache.ts            # Legacy/compatibility store cache
+│   ├── action-history.ts           # Append-only actions.jsonl + SQLite action_index
+│   ├── project-context.ts          # Workspace ASTRA.md context loader
+│   └── *.test.ts                   # Regression, WAL migration/concurrency & context-builder tests
 │
 ├── .skills/                        # Built-in skills
 │   ├── code-review/SKILL.md

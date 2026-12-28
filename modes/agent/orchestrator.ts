@@ -25,6 +25,7 @@ import {
 } from "../stream-helpers.ts";
 import {
     beginSession,
+    buildRetrievalHint,
     endSession,
     markSessionInterrupted,
     readSessionActions,
@@ -32,6 +33,8 @@ import {
     recordAgentMessage,
     flushSessionStore,
 } from "../../session";
+import { getConfig } from "../../config/index.ts";
+import { createMemoryTools } from "./memory-tools";
 import { createSessionTools } from "../../session/session-tools";
 import { promptToRetryAiCall } from "../../ai/retry-prompt";
 import { logAndContinue } from "../../core/logger";
@@ -95,7 +98,10 @@ function getToolDetailsString(toolName: string, input: any): string {
         case "execute_shell": return input.command ? `running ${chalk.magenta(`"${input.command}"`)}` : "";
         case "run_test_file": return targetPath ? `testing ${chalk.cyan(targetPath)}` : "";
         case "session_search":
+        case "search_workspace":
+        case "recall_memory":
         case "web_search": return input.query ? `searching for ${chalk.italic(`"${input.query}"`)}` : "";
+        case "save_memory": return input.key ? `saving memory ${chalk.cyan(input.key)}` : "";
         case "fetch_url": return input.url ? `fetching ${chalk.underline.dim(input.url)}` : "";
         case "browser_navigate": return input.url ? `navigating to ${chalk.underline.dim(input.url)}` : "";
         case "browser_click": return input.selector ? `clicking ${chalk.cyan(`"${input.selector}"`)}` : "";
@@ -341,6 +347,7 @@ export async function runAgentMode(preCapturedGoal?: string) {
         }
 
         const resolvedConfig = resolveProviderConfigSafe();
+        const appCfg = getConfig();
         const isUiOrSiteRequest = /build.*(site|page|dashboard|interface|app|ui|frontend|view|screen)|create.*(landing|component|layout)/i.test(goal);
         const isBrowserRequest = isBrowserAutomationRequest(goal);
         const isDocRequest = isDocumentRequest(goal);
@@ -358,6 +365,7 @@ export async function runAgentMode(preCapturedGoal?: string) {
         const rawTools = {
             ...createAgentTools(executor, { afterCreateFile: approveCreatedFile, afterQueueComponentInstall: approveComponentInstall, afterMutation: approveMutation }),
             ...(includeDocTools ? createDocumentTools(executor, { afterCreateFile: approveCreatedFile, afterMutation: approveMutation }) : {}),
+            ...createMemoryTools(config.codebasePath, { sessionId: sessionEntry.id, config: appCfg }),
             ...createSessionTools(config.codebasePath),
             ...createWebTools(tracker),
             ...wrappedMcpTools,
@@ -385,6 +393,11 @@ export async function runAgentMode(preCapturedGoal?: string) {
             useCompactInstruction ? "" : "You have access to historical state updates loaded in the overlay loop.",
             includeBrowserTools ? BROWSER_AUTOMATION_INSTRUCTION : "",
             includeDocTools ? DOCUMENT_AUTOMATION_INSTRUCTION : "",
+            buildRetrievalHint({
+                hasRag: appCfg.rag?.enabled ?? true,
+                hasMemory: appCfg.memory?.enabled ?? true,
+                isReadOnly: false,
+            }),
             uiTriggerInstruction,
             baseInstruction,
         ]

@@ -11,9 +11,13 @@ import type {
   AstraConfig,
   LocalBackend,
   LocalProviderConfig,
+  MemoryConfig,
   PermissionAction,
   ProviderProfileConfig,
   ProviderType,
+  RagConfig,
+  RagDevice,
+  RagEmbeddingProvider,
   SafetyConfig,
   ShellPolicyMode,
   ThinkingMode,
@@ -51,6 +55,8 @@ export const LOCAL_BACKENDS: LocalBackend[] = [
 export const TOOL_PROFILES: ToolProfile[] = ["auto", "full", "core"];
 export const THINKING_MODES: ThinkingMode[] = ["auto", "on", "off"];
 export const SHELL_POLICY_MODES: ShellPolicyMode[] = ["ask", "allow-readonly", "allow-all"];
+export const RAG_EMBEDDING_PROVIDERS: RagEmbeddingProvider[] = ["none", "ollama", "openai-compatible"];
+export const RAG_DEVICES: RagDevice[] = ["cpu", "auto"];
 
 function isLocalProviderType(provider: unknown): provider is LocalBackend {
   return typeof provider === "string" && LOCAL_BACKENDS.includes(provider as LocalBackend);
@@ -110,6 +116,8 @@ export function validateConfig(config: AstraConfig): string[] {
   validateLocalLike(issues, "local", config.local, false);
   validateProfiles(issues, config.profiles);
   validateSafety(issues, config.safety);
+  validateMemory(issues, config.memory);
+  validateRag(issues, config.rag);
   validatePermission(issues, "permission", config.permission);
   validateAgents(issues, config.agent);
   validateCommands(issues, config.command);
@@ -253,6 +261,74 @@ function validateSafety(issues: string[], safety: SafetyConfig | undefined): voi
     issues.push(
       `"safety.shellPolicy" must be one of ${SHELL_POLICY_MODES.join(", ")} (got "${safety.shellPolicy}").`,
     );
+  }
+}
+
+function validateMemory(issues: string[], memory: MemoryConfig | undefined): void {
+  if (memory === undefined) return;
+  if (memory === null || typeof memory !== "object" || Array.isArray(memory)) {
+    issues.push(`"memory" must be an object.`);
+    return;
+  }
+  if (memory.enabled !== undefined && typeof memory.enabled !== "boolean") {
+    issues.push(`"memory.enabled" must be a boolean.`);
+  }
+  if (memory.includeGlobal !== undefined && typeof memory.includeGlobal !== "boolean") {
+    issues.push(`"memory.includeGlobal" must be a boolean.`);
+  }
+  if (
+    memory.maxPromptTokens !== undefined &&
+    (typeof memory.maxPromptTokens !== "number" || !Number.isFinite(memory.maxPromptTokens) || memory.maxPromptTokens < 0)
+  ) {
+    issues.push(`"memory.maxPromptTokens" must be a non-negative number.`);
+  }
+}
+
+function validateRag(issues: string[], rag: RagConfig | undefined): void {
+  if (rag === undefined) return;
+  if (rag === null || typeof rag !== "object" || Array.isArray(rag)) {
+    issues.push(`"rag" must be an object.`);
+    return;
+  }
+  if (rag.enabled !== undefined && typeof rag.enabled !== "boolean") {
+    issues.push(`"rag.enabled" must be a boolean.`);
+  }
+  if (rag.autoIndex !== undefined && typeof rag.autoIndex !== "boolean") {
+    issues.push(`"rag.autoIndex" must be a boolean.`);
+  }
+  if (
+    rag.maxFileSizeBytes !== undefined &&
+    (typeof rag.maxFileSizeBytes !== "number" || !Number.isFinite(rag.maxFileSizeBytes) || rag.maxFileSizeBytes < 1024)
+  ) {
+    issues.push(`"rag.maxFileSizeBytes" must be an integer >= 1024.`);
+  }
+  if (rag.extraPaths !== undefined && !Array.isArray(rag.extraPaths)) {
+    issues.push(`"rag.extraPaths" must be an array of directory paths.`);
+  }
+  if (rag.exclude !== undefined && !Array.isArray(rag.exclude)) {
+    issues.push(`"rag.exclude" must be an array of patterns.`);
+  }
+  if (rag.embedding !== undefined) {
+    if (rag.embedding === null || typeof rag.embedding !== "object" || Array.isArray(rag.embedding)) {
+      issues.push(`"rag.embedding" must be an object.`);
+    } else {
+      if (!RAG_EMBEDDING_PROVIDERS.includes(rag.embedding.provider)) {
+        issues.push(
+          `"rag.embedding.provider" must be one of ${RAG_EMBEDDING_PROVIDERS.join(", ")} (got "${String(rag.embedding.provider)}").`,
+        );
+      }
+      if (rag.embedding.device !== undefined && !RAG_DEVICES.includes(rag.embedding.device)) {
+        issues.push(
+          `"rag.embedding.device" must be one of ${RAG_DEVICES.join(", ")} (got "${String(rag.embedding.device)}").`,
+        );
+      }
+      if (
+        rag.embedding.timeoutMs !== undefined &&
+        (typeof rag.embedding.timeoutMs !== "number" || rag.embedding.timeoutMs < 500)
+      ) {
+        issues.push(`"rag.embedding.timeoutMs" must be a number >= 500.`);
+      }
+    }
   }
 }
 

@@ -19,12 +19,15 @@ import {
 } from "../stream-helpers.ts";
 import {
     beginSession,
+    buildRetrievalHint,
     endSession,
     markSessionInterrupted,
     recordUserMessage,
     recordAgentMessage,
     flushSessionStore,
 } from "../../session";
+import { getConfig } from "../../config/index.ts";
+import { createReadOnlyMemoryTools } from "../agent/memory-tools";
 import { createSessionTools } from "../../session/session-tools";
 import { promptToRetryAiCall } from "../../ai/retry-prompt";
 import { logAndContinue } from "../../core/logger";
@@ -63,6 +66,7 @@ export function createAskTools(
     return {
         ...createReadOnlyTools(executor),
         ...(options?.includeReadOnlyDocs !== false ? createReadOnlyDocumentTools(executor) : {}),
+        ...createReadOnlyMemoryTools(codebasePath, { config: getConfig() }),
         ...createWebTools(tracker),
         ...createSessionTools(codebasePath),
     };
@@ -89,6 +93,8 @@ function getToolDetailsString(toolName: string, input: any): string {
     switch (toolName) {
         case "read_file": return targetPath ? `reading ${chalk.yellow(targetPath)}` : "";
         case "session_search":
+        case "search_workspace":
+        case "recall_memory":
         case "web_search": return input.query ? `searching for ${chalk.italic(`"${input.query}"`)}` : "";
         case "web_crawl":
         case "fetch_url": return input.url ? `fetching ${chalk.underline.dim(input.url)}` : "";
@@ -188,6 +194,7 @@ export async function runAskMode(preCapturedGoal?: string) {
         recordUserMessage(sessionEntry.id, goal.trim());
 
         const resolvedConfig = resolveProviderConfigSafe();
+        const appCfg = getConfig();
         const isDocRequest = isDocumentRequest(goal);
         const includeReadOnlyDocs =
             (resolvedConfig?.resolvedToolProfile ?? "full") === "full" || isDocRequest;
@@ -208,6 +215,11 @@ export async function runAskMode(preCapturedGoal?: string) {
             includeReadOnlyDocs
                 ? "Read-only document tools ('inspect_document', 'read_document') are available for .docx, .xlsx, .pptx, and .pdf files."
                 : "",
+            buildRetrievalHint({
+                hasRag: appCfg.rag?.enabled ?? true,
+                hasMemory: appCfg.memory?.enabled ?? true,
+                isReadOnly: true,
+            }),
             customAstraInstruction,
         ]
             .filter(Boolean)

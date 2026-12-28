@@ -252,6 +252,40 @@
       },
       "additionalProperties": true
     },
+    "memory": {
+      "type": "object",
+      "description": "Durable SQLite user memory settings.",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "maxPromptTokens": { "type": "integer", "minimum": 0 },
+        "includeGlobal": { "type": "boolean" }
+      },
+      "additionalProperties": true
+    },
+    "rag": {
+      "type": "object",
+      "description": "On-device Hybrid RAG workspace indexing settings.",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "autoIndex": { "type": "boolean" },
+        "maxFileSizeBytes": { "type": "integer", "minimum": 1024 },
+        "extraPaths": { "type": "array", "items": { "type": "string" } },
+        "exclude": { "type": "array", "items": { "type": "string" } },
+        "embedding": {
+          "type": "object",
+          "properties": {
+            "provider": { "enum": ["none", "ollama", "openai-compatible"] },
+            "model": { "type": "string" },
+            "baseUrl": { "type": "string" },
+            "apiKey": { "type": "string" },
+            "device": { "enum": ["cpu", "auto"] },
+            "timeoutMs": { "type": "integer", "minimum": 500 }
+          },
+          "additionalProperties": true
+        }
+      },
+      "additionalProperties": true
+    },
     "experimental": {
       "type": "object",
       "additionalProperties": true
